@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "minedmap-pumpkin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+minedmap = { path = "../..", default-features = false }
+pumpkin-plugin-api = "=0.2.1"
+tracing = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = "debuginfo"
