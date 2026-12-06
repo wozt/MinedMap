@@ -3,7 +3,7 @@ use std::sync::{Arc,Mutex};
 use pumpkin_plugin_api::{Context,Server,command::{Command,CommandNode,CommandSender,CommandError,ConsumedArgs},command_wit::{Arg,ArgumentType,StringType},commands::CommandHandler,permission::{Permission,PermissionDefault,PermissionLevel},text::TextComponent};
 use crate::{State,offline::Radius};
 const PERM:&str="minedmap-pumpkin:admin";
-const HELP:&str="/minedmap fullrender [overworld|nether|end], radiusrender <blocks>, clearworld <dimension|all>, pause, resume, cancel, status, help. Offline render reads only staged .pump snapshots.";
+const HELP:&str="/minedmap fullrender [overworld|nether|end], radiusrender <blocks>, clearworld <dimension|all>, pause, resume, cancel, status, help. Offline render reads existing mounted or staged .pump regions.";
 #[derive(Clone,Copy)]enum Action{Full(Option<usize>),Radius,Clear(Option<usize>),Pause,Resume,Cancel,Status,Help}
 struct Admin{state:Arc<Mutex<Option<State>>>,action:Action}
 fn failure(s:impl AsRef<str>)->CommandError{CommandError::CommandFailed(TextComponent::text(s.as_ref()))}
@@ -30,7 +30,7 @@ impl CommandHandler for Admin{
 pub fn register(context:&Context,state:Arc<Mutex<Option<State>>>)->pumpkin_plugin_api::Result<()>{
     context.register_permission(&Permission{node:PERM.into(),description:"Manage MinedMap offline and live rendering".into(),default:PermissionDefault::Op(PermissionLevel::Four),children:vec![]}).map_err(|e|format!("Register MinedMap permission: {e}"))?;
     let h=|action|Admin{state:Arc::clone(&state),action};let names=["minedmap".to_owned(),"mm".to_owned()];
-    let mut full=CommandNode::literal("fullrender").execute(h(Action::Full(None)));
+    let mut full=CommandNode::literal("fullrender").execute(h(Action::Full(None))).then(CommandNode::literal("all").execute(h(Action::Full(None))));
     let mut clear=CommandNode::literal("clearworld");
     for (name,d) in [("overworld",0),("nether",1),("the_nether",1),("end",2),("the_end",2)]{full=full.then(CommandNode::literal(name).execute(h(Action::Full(Some(d)))));clear=clear.then(CommandNode::literal(name).execute(h(Action::Clear(Some(d)))));}
     clear=clear.then(CommandNode::literal("all").execute(h(Action::Clear(None))));

@@ -62,10 +62,6 @@ fn encode(map:&[u8],light:&[u8],biomes:&[String])->Result<Vec<u8>,String>{
 fn decode(bytes:&[u8])->Result<Vec<u8>,String>{let mut raw=Vec::new();ZlibDecoder::new(bytes).take((MAX_RAW+1) as u64).read_to_end(&mut raw).map_err(err)?;if raw.len()>MAX_RAW{return Err("Oversize decoded cache tile".into());}Ok(raw)}
 fn split(raw:&[u8])->Option<(&[u8],&[u8],&[u8])>{let a=u32::from_be_bytes(raw.get(0..4)?.try_into().ok()?) as usize;let b=u32::from_be_bytes(raw.get(4..8)?.try_into().ok()?) as usize;if a>MAX_PNG||b>MAX_PNG||raw.len()<8+a+b||raw.len()>8+a+b+MAX_GRID{return None;}let map=raw.get(8..8+a)?;let light=raw.get(8+a..8+a+b)?;if !map.starts_with(b"\x89PNG\r\n\x1a\n")||!light.starts_with(b"\x89PNG\r\n\x1a\n"){return None;}Some((map,light,&raw[8+a+b..]))}
 
-const MAX_PREVIEWS:usize=8;
-const MAX_PREVIEW_QUEUE:usize=32;
-struct PreviewWork{key:RegionKey}
-struct Preview{revision:u32,used:u64,map:Vec<u8>,light:Vec<u8>}
 fn png_bytes(image:image::DynamicImage)->Result<Vec<u8>,String>{let mut out=Cursor::new(Vec::new());image.write_to(&mut out,image::ImageFormat::Png).map_err(err)?;Ok(out.into_inner())}
 fn small_png(data:&[u8])->Option<image::DynamicImage>{
     if data.get(12..16)!=Some(b"IHDR".as_slice()){return None;}
@@ -73,11 +69,11 @@ fn small_png(data:&[u8])->Option<image::DynamicImage>{
     image::load_from_memory_with_format(data,image::ImageFormat::Png).ok()
 }
 pub struct Cache{root:PathBuf,regions:BTreeMap<RegionKey,RegionInfo>,legacy:BTreeSet<Key>,revision:u32,
-    previews:BTreeMap<RegionKey,Preview>,preview_queue:VecDeque<RegionKey>,preview_work:Option<PreviewWork>,use_seq:u64,scale:u32,pyramid:pyramid::Pyramid}
+    pyramid:pyramid::Pyramid}
 impl Cache{
     pub fn open(root:&Path,world:&str,nether_y:i32)->Result<Self,String>{
         if world.len()>100{return Err("World ID too long".into());}let encoded:String=world.as_bytes().iter().map(|b|format!("{b:02x}")).collect();let root=root.join(format!("tiles-v1-n{nether_y}")).join(encoded);
-        let mut cache=Self{root,regions:BTreeMap::new(),legacy:BTreeSet::new(),revision:1,previews:BTreeMap::new(),preview_queue:VecDeque::new(),preview_work:None,use_seq:0,scale:1,pyramid:pyramid::Pyramid::default()};
+        let mut cache=Self{root,regions:BTreeMap::new(),legacy:BTreeSet::new(),revision:1,pyramid:pyramid::Pyramid::default()};
         for (dim,name) in DIMENSIONS.iter().enumerate(){let dir=cache.root.join(name);fs::create_dir_all(&dir).map_err(err)?;for entry in fs::read_dir(&dir).map_err(err)?{let entry=entry.map_err(err)?;if !entry.file_type().map_err(err)?.is_file(){continue;}let name=entry.file_name();let Some(name)=name.to_str() else{continue;};
             if let Some(key)=RegionKey::from_filename(dim,name){if cache.regions.len()>=MAX_REGIONS{return Err("Region archive limit exceeded".into());}match RegionInfo::scan(&entry.path()){Ok(info)=>{cache.regions.insert(key,info);},Err(e)=>tracing::warn!("MinedMap cache scan: {e}")}continue;}
             if let Some((x,z))=name.strip_suffix(".tile").and_then(|n|n.split_once('_')){if let Some(k)=Key::new(DIMENSIONS[dim],x,z){if cache.legacy.len()>=MAX_LEGACY{return Err("Legacy cache limit exceeded".into());}cache.legacy.insert(k);}}
@@ -87,7 +83,6 @@ impl Cache{
     pub fn zoom_index(&mut self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->serde_json::Value{let mut p=std::mem::take(&mut self.pyramid);let v=p.index(self,dim,level,x0,z0,x1,z1);self.pyramid=p;v}
     pub fn zoom_image(&mut self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{self.pyramid.image(dim,level,x,z,light)}
     pub fn zoom_step(&mut self){let mut p=std::mem::take(&mut self.pyramid);p.step(self);self.pyramid=p;}
-    pub fn set_scale(&mut self,scale:u32){self.scale=if scale==4{4}else{1};}
     fn path(&self,k:RegionKey)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.mmr",k.x,k.z))}
     fn legacy_path(&self,k:Key)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.tile",k.x,k.z))}
     fn entry(&self,k:Key)->Option<Entry>{self.regions.get(&k.region()).map(|r|r.entries[k.slot()]).filter(|e|e.offset!=0)}
@@ -124,23 +119,8 @@ impl Cache{
         'outer:for (rk,r) in self.regions.range(RegionKey{dim:lo.dim,x:rlo.x,z:i32::MIN}..=RegionKey{dim:hi.dim,x:rhi.x,z:i32::MAX}){if rk.z<rlo.z||rk.z>rhi.z{continue;}for (slot,e) in r.entries.iter().enumerate(){if e.offset==0{continue;}let k=rk.chunk(slot);if k.x<lo.x||k.x>hi.x||k.z<lo.z||k.z>hi.z{continue;}if tiles.len()>=2048{limited=true;break 'outer;}tiles.push((k.x,k.z,e.revision));}}
         if !limited{for k in self.legacy.range(Key{dim:lo.dim,x:lo.x,z:i32::MIN}..=Key{dim:hi.dim,x:hi.x,z:i32::MAX}){if k.z<lo.z||k.z>hi.z{continue;}if tiles.len()>=2048{limited=true;break;}tiles.push((k.x,k.z,1));}}serde_json::json!({"tiles":tiles,"limited":limited})
     }
-    /// Region-scale browser index. Only completed composites are published; stale
-    /// composites remain visible while a newer version is assembled incrementally.
-    pub fn viewport_regions(&mut self,dim:usize,x0:i32,z0:i32,x1:i32,z1:i32)->serde_json::Value{
-        let valid=|v:i32|v.unsigned_abs()<=58594;
-        if dim>=3||![x0,z0,x1,z1].into_iter().all(valid)||x1<x0||z1<z0||x1-x0>32||z1-z0>32{return serde_json::json!({"tiles":[],"limited":true,"pending":0});}
-        let mut keys:Vec<_>=self.regions.range(RegionKey{dim,x:x0,z:i32::MIN}..=RegionKey{dim,x:x1,z:i32::MAX}).filter(|(k,r)|k.z>=z0&&k.z<=z1&&r.count>0).map(|(k,r)|(*k,r.revision)).collect();
-        let cx=(x0+x1)/2;let cz=(z0+z1)/2;keys.sort_by_key(|(k,_)|((k.x-cx).abs().max((k.z-cz).abs()),*k));let limited=keys.len()>MAX_PREVIEWS;keys.truncate(MAX_PREVIEWS);
-        let mut tiles=Vec::new();let mut pending=0;self.use_seq=self.use_seq.saturating_add(1);
-        for (k,revision) in keys{let ready=self.previews.get_mut(&k);let current=ready.as_ref().is_some_and(|p|p.revision==revision);if let Some(p)=ready{p.used=self.use_seq;tiles.push((k.x,k.z,p.revision));}
-            if !current{pending+=1;if self.preview_work.as_ref().is_none_or(|w|w.key!=k)&&!self.preview_queue.contains(&k)&&self.preview_queue.len()<MAX_PREVIEW_QUEUE{self.preview_queue.push_back(k);}}
-        }serde_json::json!({"tiles":tiles,"limited":limited,"pending":pending})
-    }
-    pub fn region_image(&mut self,dim:usize,x:i32,z:i32,light:bool)->Option<Vec<u8>>{if dim>=3||x.unsigned_abs()>58594||z.unsigned_abs()>58594{return None;}let p=self.previews.get_mut(&RegionKey{dim,x,z})?;self.use_seq=self.use_seq.saturating_add(1);p.used=self.use_seq;Some((if light{&p.light}else{&p.map}).clone())}
-    /// Never assemble a complete region from an HTTP request. Read a bounded number
-    /// of records in each scheduler invocation; absent chunks remain transparent.
     /// Only delete map-cache filenames in the selected private cache directory.
-    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=DIMENSIONS.len(){return Err("Invalid dimension".into());}self.pyramid.clear(dim);self.previews.retain(|k,_|k.dim!=dim);self.preview_queue.retain(|k|k.dim!=dim);if self.preview_work.as_ref().is_some_and(|w|w.key.dim==dim){self.preview_work=None;}let dir=self.root.join(DIMENSIONS[dim]);let mut n=0;for entry in fs::read_dir(dir).map_err(err)?{let entry=entry.map_err(err)?;if !entry.file_type().map_err(err)?.is_file(){continue;}let name=entry.file_name();let Some(name)=name.to_str()else{continue;};let region=RegionKey::from_filename(dim,name);let legacy=name.strip_suffix(".tile").and_then(|s|s.split_once('_')).and_then(|(x,z)|Key::new(DIMENSIONS[dim],x,z));if region.is_some()||legacy.is_some(){match fs::remove_file(entry.path()){Ok(())=>{if let Some(k)=region{self.regions.remove(&k);}if let Some(k)=legacy{self.legacy.remove(&k);}n+=1;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}}}Ok(n)}
+    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=DIMENSIONS.len(){return Err("Invalid dimension".into());}self.pyramid.clear(dim);let dir=self.root.join(DIMENSIONS[dim]);let mut n=0;for entry in fs::read_dir(dir).map_err(err)?{let entry=entry.map_err(err)?;if !entry.file_type().map_err(err)?.is_file(){continue;}let name=entry.file_name();let Some(name)=name.to_str()else{continue;};let region=RegionKey::from_filename(dim,name);let legacy=name.strip_suffix(".tile").and_then(|s|s.split_once('_')).and_then(|(x,z)|Key::new(DIMENSIONS[dim],x,z));if region.is_some()||legacy.is_some(){match fs::remove_file(entry.path()){Ok(())=>{if let Some(k)=region{self.regions.remove(&k);}if let Some(k)=legacy{self.legacy.remove(&k);}n+=1;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}}}Ok(n)}
 }
 #[cfg(test)]mod tests{
     use super::*;

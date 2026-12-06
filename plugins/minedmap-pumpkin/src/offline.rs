@@ -12,9 +12,12 @@ impl Radius{
     fn contains(self,k:Key)->bool{if k.dim!=self.dim{return false;}let nearest=|c:i32,p:i32|{let a=i64::from(c)*16;let b=a+15;let p=i64::from(p);p-p.clamp(a,b)};let dx=nearest(k.x,self.x);let dz=nearest(k.z,self.z);dx*dx+dz*dz<=i64::from(self.blocks).pow(2)}
     fn intersects_region(self,x:i32,z:i32)->bool{let nearest=|c:i32,p:i32|{let a=i64::from(c)*512;let b=a+511;let p=i64::from(p);p-p.clamp(a,b)};let dx=nearest(x,self.x);let dz=nearest(z,self.z);dx*dx+dz*dz<=i64::from(self.blocks).pow(2)}
 }
-struct Input{dim:usize,x:i32,z:i32,path:PathBuf}
-struct Current{input:Input,reader:PumpRegion<fs::File>,indices:VecDeque<usize>}
-pub struct Job{files:VecDeque<Input>,current:Option<Current>,registry:PumpRegistry,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>}
+#[derive(Clone,Copy,PartialEq,Eq)]struct Stamp{len:u64,modified:std::time::SystemTime}
+fn stamp(path:&Path)->Result<Stamp,String>{let m=fs::metadata(path).map_err(fail)?;Ok(Stamp{len:m.len(),modified:m.modified().map_err(fail)?})}
+pub fn inventory(root:&Path)->[usize;3]{std::array::from_fn(|i|fs::read_dir(root.join("offline").join(DIMENSIONS[i]).join("region")).ok().into_iter().flatten().filter_map(Result::ok).filter(|e|e.file_type().is_ok_and(|t|t.is_file())&&filename(&e.path()).is_some()).count())}
+struct Input{dim:usize,x:i32,z:i32,path:PathBuf,attempt:u8}
+struct Current{input:Input,reader:PumpRegion<fs::File>,indices:VecDeque<usize>,stamp:Stamp}
+pub struct Job{files:VecDeque<Input>,current:Option<Current>,registry:PumpRegistry,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64}
 fn fail(e:impl std::fmt::Display)->String{e.to_string()}
 fn filename(path:&Path)->Option<(i32,i32)>{let s=path.file_name()?.to_str()?.strip_prefix("r.")?.strip_suffix(".pump")?;let (x,z)=s.split_once('.')?;let(x,z)=(x.parse::<i32>().ok()?,z.parse::<i32>().ok()?);if x.unsigned_abs()>58594||z.unsigned_abs()>58594{return None;}Some((x,z))}
 impl Job{
@@ -23,23 +26,32 @@ impl Job{
         if marker.trim()!=world{return Err("Offline snapshot world.txt does not match configured world".into());}
         let registry=PumpRegistry::load(&root.join("pump-5023.tsv")).map_err(fail)?;let mut files=Vec::new();
         for (i,d) in DIMENSIONS.iter().enumerate(){if dim.is_some_and(|v|v!=i)||radius.is_some_and(|r|r.dim!=i){continue;}let dir=root.join(d).join("region");let entries=match fs::read_dir(&dir){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(fail(e))};
-            for entry in entries{let entry=entry.map_err(fail)?;if !entry.file_type().map_err(fail)?.is_file(){continue;}let path=entry.path();let Some((x,z))=filename(&path)else{continue;};if radius.is_some_and(|r|!r.intersects_region(x,z)){continue;}if files.len()>=MAX_INPUTS{return Err("Too many staged region files".into());}files.push(Input{dim:i,x,z,path});}
+            for entry in entries{let entry=entry.map_err(fail)?;if !entry.file_type().map_err(fail)?.is_file(){continue;}let path=entry.path();let Some((x,z))=filename(&path)else{continue;};if radius.is_some_and(|r|!r.intersects_region(x,z)){continue;}if files.len()>=MAX_INPUTS{return Err("Too many staged region files".into());}files.push(Input{dim:i,x,z,path,attempt:0});}
         }
         if files.is_empty(){return Err("No staged .pump terrain regions match this render. See docs/pump-plugin-offline.md".into());}
-        files.sort_by_key(|v|(v.dim,v.x,v.z));let total=files.len();Ok(Self{files:files.into(),current:None,registry,radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None})
+        files.sort_by_key(|v|(v.dim,v.x,v.z));let total=files.len();Ok(Self{files:files.into(),current:None,registry,radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0})
     }
     fn error(&mut self,message:String){self.errors=self.errors.saturating_add(1);tracing::warn!("MinedMap offline: {message}");self.last_error=Some(message);}
-    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"last_error":self.last_error,"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
+    fn retry(&mut self,mut input:Input,message:String){if input.attempt<2{input.attempt+=1;self.retries+=1;tracing::warn!("MinedMap source retry {}: {message}",input.path.display());self.files.push_back(input);}else{self.error(format!("{}: {message}",input.path.display()));self.regions_done+=1;}}
+    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"last_error":self.last_error,"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
     /// A single region open or a single verified chunk per invocation.
     /// Returns true only after all matching staged region files are exhausted.
     pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas)->bool{
-        if self.current.is_none(){let Some(input)=self.files.pop_front()else{return true;};let opened=fs::File::open(&input.path).map_err(fail).and_then(|f|PumpRegion::new(f).map_err(fail));match opened{Ok(reader) if (reader.x,reader.z)==(input.x,input.z)=>{let indices=reader.chunk_indices().collect::<VecDeque<_>>();self.current=Some(Current{input,reader,indices});},Ok(_)=>{self.error(format!("Region header coordinates disagree with {}",input.path.display()));self.regions_done+=1;},Err(e)=>{self.error(format!("{}: {e}",input.path.display()));self.regions_done+=1;}}return false;}
-        let Some(mut current)=self.current.take()else{return false;};let Some(slot)=current.indices.pop_front()else{self.regions_done+=1;return false;};
+        if self.current.is_none(){
+            let Some(input)=self.files.pop_front()else{return true;};
+            let opened=(||->Result<(PumpRegion<fs::File>,Stamp),String>{let before=stamp(&input.path)?;let reader=PumpRegion::new(fs::File::open(&input.path).map_err(fail)?).map_err(fail)?;if stamp(&input.path)?!=before{return Err("Region changed while opening".into());}if (reader.x,reader.z)!=(input.x,input.z){return Err("Region header coordinates disagree".into());}Ok((reader,before))})();
+            match opened{Ok((reader,stamp))=>{let indices=reader.chunk_indices().collect::<VecDeque<_>>();self.current=Some(Current{input,reader,indices,stamp});},Err(e)=>self.retry(input,e)}return false;
+        }
+        let Some(mut current)=self.current.take()else{return false;};
+        if stamp(&current.input.path).ok()!=Some(current.stamp){self.retry(current.input,"Region changed during render".into());return false;}
+        let Some(slot)=current.indices.pop_front()else{self.regions_done+=1;return false;};
         let key=Key{dim:current.input.dim,x:current.input.x*32+(slot%32) as i32,z:current.input.z*32+(slot/32) as i32};
         if self.radius.is_none_or(|r|r.contains(key)){
+            let raw=current.reader.read_raw_chunk(slot).map_err(fail).and_then(|v|v.ok_or_else(||"Missing terrain chunk record".into()));
+            if stamp(&current.input.path).ok()!=Some(current.stamp){self.retry(current.input,"Region changed while reading a chunk".into());return false;}
             self.scanned+=1;
             let result=(||->Result<(),String>{
-                let raw=current.reader.read_raw_chunk(slot).map_err(fail)?.ok_or("Missing staged chunk record")?;
+                let raw=raw?;
                 let data=if raw.starts_with(b"PCHK"){self.registry.decode(&raw,key.x,key.z).map_err(fail)?}else if raw.first()==Some(&10){fastnbt::from_bytes::<de::Chunk>(&raw).map_err(fail)?}else{return Err("Unsupported staged chunk payload".into());};
                 let (map,light,grid)=render(&data,key,blocks,biomes,nether_y,atlas)?;cache.save(key,&map,&light,&grid)
             })();
