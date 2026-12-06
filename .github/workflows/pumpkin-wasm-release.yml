@@ -29,6 +29,8 @@ jobs:
           key: pumpkin-wasip2-v1
       - name: Install atlas generator dependency
         run: sudo apt-get update && sudo apt-get install -y python3-pil
+      - name: Persistent cache regression
+        run: cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml reopen_zoom_without_players
       - name: Build locked WASM
         run: |
           bash plugins/minedmap-pumpkin/build.sh

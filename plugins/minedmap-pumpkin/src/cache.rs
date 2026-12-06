@@ -81,7 +81,7 @@ impl Cache{
         let regions=&cache.regions;cache.legacy.retain(|k|!regions.get(&k.region()).is_some_and(|r|r.entries[k.slot()].offset!=0));Ok(cache)
     }
     pub fn zoom_index(&mut self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->serde_json::Value{let mut p=std::mem::take(&mut self.pyramid);let v=p.index(self,dim,level,x0,z0,x1,z1);self.pyramid=p;v}
-    pub fn zoom_image(&mut self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{self.pyramid.image(dim,level,x,z,light)}
+    pub fn zoom_image(&mut self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{{let mut p=std::mem::take(&mut self.pyramid);let v=p.image(self,dim,level,x,z,light);self.pyramid=p;v}}
     pub fn zoom_step(&mut self){let mut p=std::mem::take(&mut self.pyramid);p.step(self);self.pyramid=p;}
     fn path(&self,k:RegionKey)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.mmr",k.x,k.z))}
     fn legacy_path(&self,k:Key)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.tile",k.x,k.z))}
@@ -120,7 +120,7 @@ impl Cache{
         if !limited{for k in self.legacy.range(Key{dim:lo.dim,x:lo.x,z:i32::MIN}..=Key{dim:hi.dim,x:hi.x,z:i32::MAX}){if k.z<lo.z||k.z>hi.z{continue;}if tiles.len()>=2048{limited=true;break;}tiles.push((k.x,k.z,1));}}serde_json::json!({"tiles":tiles,"limited":limited})
     }
     /// Only delete map-cache filenames in the selected private cache directory.
-    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=DIMENSIONS.len(){return Err("Invalid dimension".into());}self.pyramid.clear(dim);let dir=self.root.join(DIMENSIONS[dim]);let mut n=0;for entry in fs::read_dir(dir).map_err(err)?{let entry=entry.map_err(err)?;if !entry.file_type().map_err(err)?.is_file(){continue;}let name=entry.file_name();let Some(name)=name.to_str()else{continue;};let region=RegionKey::from_filename(dim,name);let legacy=name.strip_suffix(".tile").and_then(|s|s.split_once('_')).and_then(|(x,z)|Key::new(DIMENSIONS[dim],x,z));if region.is_some()||legacy.is_some(){match fs::remove_file(entry.path()){Ok(())=>{if let Some(k)=region{self.regions.remove(&k);}if let Some(k)=legacy{self.legacy.remove(&k);}n+=1;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}}}Ok(n)}
+    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=DIMENSIONS.len(){return Err("Invalid dimension".into());}self.pyramid.clear(dim);let zoom=self.root.join("zoom-v1").join(DIMENSIONS[dim]);if zoom.is_dir(){fs::remove_dir_all(zoom).map_err(err)?;}let dir=self.root.join(DIMENSIONS[dim]);let mut n=0;for entry in fs::read_dir(dir).map_err(err)?{let entry=entry.map_err(err)?;if !entry.file_type().map_err(err)?.is_file(){continue;}let name=entry.file_name();let Some(name)=name.to_str()else{continue;};let region=RegionKey::from_filename(dim,name);let legacy=name.strip_suffix(".tile").and_then(|s|s.split_once('_')).and_then(|(x,z)|Key::new(DIMENSIONS[dim],x,z));if region.is_some()||legacy.is_some(){match fs::remove_file(entry.path()){Ok(())=>{if let Some(k)=region{self.regions.remove(&k);}if let Some(k)=legacy{self.legacy.remove(&k);}n+=1;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}}}Ok(n)}
 }
 #[cfg(test)]mod tests{
     use super::*;

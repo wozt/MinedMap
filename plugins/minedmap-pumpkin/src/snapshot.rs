@@ -116,7 +116,7 @@ impl Capture {
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0018","mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0018","mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn atomic_json(&self,name:&str,v:&serde_json::Value)->Result<(),String>{
         use std::io::Write;
@@ -159,7 +159,7 @@ impl Capture {
                 let Some(dim)=dimension(&w.get_dimension()) else{continue;};
                 let spawn=w.get_spawn_location().pos;
                 let (x,z)=(spawn.x.div_euclid(16),spawn.z.div_euclid(16));
-                self.centers[dim]=Some((x,z));
+                self.centers[dim]=self.cache.as_ref().and_then(|c|c.center(dim)).or(Some((x,z)));
                 for dz in -self.radius..=self.radius {for dx in -self.radius..=self.radius {
                     let k=Key{dim,x:x+dx,z:z+dz};if valid(k.x,k.z)&&seen.insert(k){targets.push((dx.abs().max(dz.abs()),k));}
                 }}
@@ -181,7 +181,7 @@ impl Capture {
             if self.world.is_none(){self.world=worlds.iter().find(|w|w.get_dimension()=="minecraft:overworld").map(|w|w.get_id());}
             let Some(id)=self.world.as_deref() else {self.status="waiting_for_world";return;};
             if !worlds.iter().any(|w|w.get_id()==id){self.status="waiting_for_world";return;}
-            match Cache::open(&self.atlas.cache_root(&self.root),id,self.nether_y){Ok(c)=>{self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
+            match Cache::open(&self.root,id,self.nether_y){Ok(c)=>{self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
         if self.tick%1200==1 || (self.source_error.is_some() && self.tick%100==0){
             if let Some(world)=self.world.as_deref(){match crate::offline::inventory(world){Ok(counts)=>{self.source_counts=counts;self.source_error=None;},Err(e)=>{self.source_error=Some(e);}}}
@@ -191,7 +191,7 @@ impl Capture {
         }
         if self.tick%20==1 {self.players=crate::players::snapshot(&server,self.world.as_deref());}
         let tps=server.get_tps();let healthy=!tps.is_finite()||tps<=0.0||tps>=self.mintps;
-        if let Some(cache)=self.cache.as_mut(){if healthy{cache.migrate_one();cache.zoom_step();}}
+        if let Some(cache)=self.cache.as_mut(){cache.zoom_step();if healthy{cache.migrate_one();}}
         if self.restore_pending{self.status="waiting_for_checkpoint_sources";return;}
         if self.tick%20==1{if let Some(j)=self.offline.as_ref(){let now=std::time::Instant::now();if let Some((prev,n))=self.rate_sample{let dt=now.duration_since(prev).as_secs_f64();if dt>0.0{let r=j.rendered.saturating_sub(n) as f64/dt;self.rate=if self.rate==0.0{r}else{self.rate*0.7+r*0.3};}}self.rate_sample=Some((now,j.rendered));}}
         if !healthy && self.offline.is_some(){self.status="waiting_for_tps";return;}

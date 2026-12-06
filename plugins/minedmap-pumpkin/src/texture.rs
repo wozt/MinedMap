@@ -7,7 +7,7 @@ const SIZE:u32=4;
 const EMBEDDED:&[u8]=include_bytes!("../generated/textures.json");
 #[cfg(not(target_arch="wasm32"))]
 const EMBEDDED:&[u8]=b"{}";
-pub struct Atlas { tiles:HashMap<String,Vec<u8>>, source:&'static str, fingerprint:u64 }
+pub struct Atlas { tiles:HashMap<String,Vec<u8>>, source:&'static str }
 impl Atlas {
     pub fn load(path:&Path)->Result<Self,String>{
         let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"auto".into());
@@ -24,14 +24,10 @@ impl Atlas {
         if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
         let tiles:HashMap<String,Vec<u8>>=serde_json::from_slice(&bytes).map_err(|e|format!("Invalid texture atlas: {e}"))?;
         if tiles.len()>10000||tiles.iter().any(|(k,v)|k.len()>200||v.len()!=64){return Err("Invalid 4x4 texture atlas entries".into());}
-        let fingerprint=xxhash_rust::xxh64::xxh64(&bytes,0);
         let source=if tiles.is_empty(){"classic"}else{source};
-        tracing::info!("MinedMap: {} block textures loaded (4x4), source {}",tiles.len(),source);Ok(Self{tiles,source,fingerprint})
+        tracing::info!("MinedMap: {} block textures loaded (4x4), source {}",tiles.len(),source);Ok(Self{tiles,source})
     }
     pub fn source(&self)->&str{self.source}
-    pub fn cache_root(&self,root:&Path)->std::path::PathBuf{
-        if self.tiles.is_empty(){root.join("atlas-classic-v2")}else{root.join(format!("atlas-v2-{:016x}",self.fingerprint))}
-    }
     pub fn len(&self)->usize{self.tiles.len()}
     pub fn scale(&self)->u32{if self.tiles.is_empty(){1}else{SIZE}}
     pub fn apply(&self,base:RgbaImage,chunk:&ProcessedChunk,names:&[String])->RgbaImage{
