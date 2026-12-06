@@ -160,3 +160,6 @@ where
 	let file = File::open(path).context("Failed to open file")?;
 	Ok(from_reader(file))
 }
+
+#[path = "pump_region.rs"]
+pub mod pump;
