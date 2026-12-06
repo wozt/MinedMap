@@ -17,7 +17,7 @@ fn stamp(path:&Path)->Result<Stamp,String>{let m=fs::metadata(path).map_err(fail
 pub fn inventory(root:&Path)->[usize;3]{std::array::from_fn(|i|fs::read_dir(root.join("offline").join(DIMENSIONS[i]).join("region")).ok().into_iter().flatten().filter_map(Result::ok).filter(|e|e.file_type().is_ok_and(|t|t.is_file())&&filename(&e.path()).is_some()).count())}
 struct Input{dim:usize,x:i32,z:i32,path:PathBuf,attempt:u8}
 struct Current{input:Input,reader:PumpRegion<fs::File>,indices:VecDeque<usize>,stamp:Stamp}
-pub struct Job{files:VecDeque<Input>,current:Option<Current>,registry:PumpRegistry,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64}
+pub struct Job{files:VecDeque<Input>,current:Option<Current>,registry:PumpRegistry,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64,skip_cached:bool, skipped:u64, selected_dim:Option<usize>}
 fn fail(e:impl std::fmt::Display)->String{e.to_string()}
 fn filename(path:&Path)->Option<(i32,i32)>{let s=path.file_name()?.to_str()?.strip_prefix("r.")?.strip_suffix(".pump")?;let (x,z)=s.split_once('.')?;let(x,z)=(x.parse::<i32>().ok()?,z.parse::<i32>().ok()?);if x.unsigned_abs()>58594||z.unsigned_abs()>58594{return None;}Some((x,z))}
 impl Job{
@@ -29,11 +29,31 @@ impl Job{
             for entry in entries{let entry=entry.map_err(fail)?;if !entry.file_type().map_err(fail)?.is_file(){continue;}let path=entry.path();let Some((x,z))=filename(&path)else{continue;};if radius.is_some_and(|r|!r.intersects_region(x,z)){continue;}if files.len()>=MAX_INPUTS{return Err("Too many staged region files".into());}files.push(Input{dim:i,x,z,path,attempt:0});}
         }
         if files.is_empty(){return Err("No staged .pump terrain regions match this render. See docs/pump-plugin-offline.md".into());}
-        files.sort_by_key(|v|(v.dim,v.x,v.z));let total=files.len();Ok(Self{files:files.into(),current:None,registry,radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0})
+        files.sort_by_key(|v|(v.dim,v.x,v.z));let total=files.len();Ok(Self{files:files.into(),current:None,registry,radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0,skip_cached:false,skipped:0,selected_dim:dim})
+    }
+    pub fn skip_existing(&mut self){self.skip_cached=true;}
+    pub fn prioritize(&mut self,centers:[Option<(i32,i32)>;3]){
+        self.files.make_contiguous().sort_by_key(|v|{let (x,z)=centers[v.dim].unwrap_or((0,0));let dx=i64::from(v.x)-i64::from(x.div_euclid(32));let dz=i64::from(v.z)-i64::from(z.div_euclid(32));(v.dim,dx*dx+dz*dz,v.x,v.z)});
+    }
+    pub fn checkpoint(&self,world:&str,paused:bool)->serde_json::Value{
+        let pending:Vec<_>=self.current.iter().map(|c|&c.input).chain(self.files.iter()).map(|i|[i.dim as i64,i.x as i64,i.z as i64]).collect();
+        serde_json::json!({"version":1,"world":world,"dimension":self.selected_dim,"radius":self.radius.map(|r|[r.dim as i64,r.x as i64,r.z as i64,r.blocks as i64]),"pending":pending,"regions_total":self.regions_total,"regions_done":self.regions_done,"rendered":self.rendered,"scanned":self.scanned,"skipped":self.skipped,"errors":self.errors,"retries":self.retries,"last_error":self.last_error,"skip_cached":self.skip_cached,"paused":paused})
+    }
+    pub fn restore(root:&Path,world:&str,v:&serde_json::Value)->Result<Self,String>{
+        if v["version"].as_u64()!=Some(1)||v["world"].as_str()!=Some(world){return Err("Checkpoint version/world mismatch".into());}
+        let dim=v["dimension"].as_u64().map(|d|d as usize);if dim.is_some_and(|d|d>=3){return Err("Invalid checkpoint dimension".into());}
+        let radius=if v["radius"].is_null(){None}else{let a=v["radius"].as_array().ok_or("Invalid checkpoint radius")?;if a.len()!=4{return Err("Invalid checkpoint radius".into());}let get=|i:usize|a[i].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Invalid checkpoint radius");let d=get(0)?;let blocks=get(3)?;if !(0..3).contains(&d)||!(1..=10000).contains(&blocks){return Err("Invalid checkpoint radius".into());}Some(Radius{dim:d as usize,x:get(1)?,z:get(2)?,blocks})};
+        let mut job=Self::new(root,world,dim,radius)?;
+        let pending=v["pending"].as_array().ok_or("Invalid checkpoint pending list")?;if pending.len()>MAX_INPUTS{return Err("Checkpoint too large".into());}
+        let mut available:std::collections::BTreeMap<_,_>=job.files.drain(..).map(|i|((i.dim as i64,i.x as i64,i.z as i64),i)).collect();
+        for row in pending{let a=row.as_array().ok_or("Invalid checkpoint region")?;if a.len()!=3{return Err("Invalid checkpoint region".into());}let k=(a[0].as_i64().ok_or("Invalid region")?,a[1].as_i64().ok_or("Invalid region")?,a[2].as_i64().ok_or("Invalid region")?);job.files.push_back(available.remove(&k).ok_or("Checkpoint source region missing; verify world mounts")?);}
+        job.regions_total=v["regions_total"].as_u64().ok_or("Missing checkpoint total")? as usize;job.regions_done=v["regions_done"].as_u64().unwrap_or(0);
+        if job.regions_total>MAX_INPUTS||job.regions_done+job.files.len() as u64!=job.regions_total as u64{return Err("Inconsistent checkpoint region count".into());}
+        job.rendered=v["rendered"].as_u64().unwrap_or(0);job.scanned=v["scanned"].as_u64().unwrap_or(0);job.skipped=v["skipped"].as_u64().unwrap_or(0);job.errors=v["errors"].as_u64().unwrap_or(0);job.retries=v["retries"].as_u64().unwrap_or(0);job.last_error=v["last_error"].as_str().map(str::to_owned);job.skip_cached=v["skip_cached"].as_bool().unwrap_or(false);Ok(job)
     }
     fn error(&mut self,message:String){self.errors=self.errors.saturating_add(1);tracing::warn!("MinedMap offline: {message}");self.last_error=Some(message);}
     fn retry(&mut self,mut input:Input,message:String){if input.attempt<2{input.attempt+=1;self.retries+=1;tracing::warn!("MinedMap source retry {}: {message}",input.path.display());self.files.push_back(input);}else{self.error(format!("{}: {message}",input.path.display()));self.regions_done+=1;}}
-    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"last_error":self.last_error,"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
+    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"skipped":self.skipped,"last_error":self.last_error,"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
     /// A single region open or a single verified chunk per invocation.
     /// Returns true only after all matching staged region files are exhausted.
     pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas)->bool{
@@ -47,6 +67,7 @@ impl Job{
         let Some(slot)=current.indices.pop_front()else{self.regions_done+=1;return false;};
         let key=Key{dim:current.input.dim,x:current.input.x*32+(slot%32) as i32,z:current.input.z*32+(slot/32) as i32};
         if self.radius.is_none_or(|r|r.contains(key)){
+            if self.skip_cached && cache.has(key){self.skipped+=1;self.current=Some(current);return false;}
             let raw=current.reader.read_raw_chunk(slot).map_err(fail).and_then(|v|v.ok_or_else(||"Missing terrain chunk record".into()));
             if stamp(&current.input.path).ok()!=Some(current.stamp){self.retry(current.input,"Region changed while reading a chunk".into());return false;}
             self.scanned+=1;
