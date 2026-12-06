@@ -150,7 +150,7 @@ mod tests {
         b.extend([1,2,3,0,63,8,0,1]); let mut bio=vec![3;64]; bio[5]=8; b.extend(bio);
         b.push(0); tail(&mut b); let c=PumpChunk::decode(&b,-3,7).unwrap();
         assert_eq!(c.sections[0].blocks[17],23); assert_eq!(c.sections[0].biomes[5],8);
-        b[43]=255; assert!(PumpChunk::decode(&b,-3,7).is_err());
+        b[44]=255; assert!(PumpChunk::decode(&b,-3,7).is_err());
     }
     #[test] fn dense_with_light() {
         let mut b=header(1); b.push(2); for i in 0..4096u16 { b.extend(i.to_be_bytes()); }
