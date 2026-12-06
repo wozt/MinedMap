@@ -7,13 +7,16 @@ function center(){const d=latest?.dimensions?.find(d=>d.id===dim);if(d?.center){
 function select(next){if(dim===next)return;views.set(dim,[map.getCenter(),map.getZoom()]);dim=next;generation++;clear();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],2);initial=!old&&!latest?.dimensions?.find(d=>d.id===dim)?.center;}
 document.querySelectorAll('[data-dim]').forEach(b=>b.onclick=()=>select(b.dataset.dim));document.getElementById('center').onclick=()=>center();
 light.onchange=()=>{generation++;clear();};
-map.on('mousemove',e=>{document.getElementById('coords').textContent=`X: ${Math.floor(e.latlng.lng)} Z: ${Math.floor(-e.latlng.lat)}`;});
+let hover=null, lastHover='', biomeBusy=false;
+map.on('mousemove',e=>{const x=Math.floor(e.latlng.lng),z=Math.floor(-e.latlng.lat);hover={x,z,dim};document.getElementById('coords').textContent=`X: ${x} Z: ${z}`;});
+map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').textContent='Biome: —';});
+setInterval(async()=>{document.getElementById('footer-dim').textContent=dim;if(!hover||biomeBusy)return;const h={...hover,dim},key=`${dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){document.getElementById('biome').textContent='Biome: unavailable';}finally{biomeBusy=false;}},350);
 async function json(path){const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw Error(r.status);return r.json();}
 function overlay(x,z,revision,layer){const b=[[-(z+1)*16,x*16],[-z*16,(x+1)*16]];return L.imageOverlay(`/tile/${dim}/${x}/${z}/${layer}.png?r=${revision}`,b,{opacity:layer==='light'?0.75:1,interactive:false});}
 async function update(){if(busy)return;busy=true;try{
- latest=await json('/status.json');document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;}
+ latest=await json('/status.json');if(latest.ui_version!=='0011')throw Error('Server/UI version mismatch');document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;}
  if(initial&&center())initial=false;
- const a=latest.active;status.textContent=latest.status+(a?` — ${a.dimension} (${a.x}, ${a.z}): ${a.columns}/256 columns`:'')+` · queue ${latest.queue}`;
+ const a=latest.active;status.textContent=latest.status+(a?` — ${a.dimension} (${a.x}, ${a.z}): ${a.columns}/256 columns`:'')+` · queue ${latest.queue} · players ${latest.matching_players}/${latest.online_players} · probes ${latest.chunk_probes} · misses ${latest.chunk_misses}`;
  const token=generation,current=dim,b=map.getBounds();let x0=Math.floor(b.getWest()/16),x1=Math.floor(b.getEast()/16),z0=Math.floor(-b.getNorth()/16),z1=Math.floor(-b.getSouth()/16);
  // Bound viewport requests; show a useful message when a very wide view needs zooming.
  if(x1-x0>256||z1-z0>256){status.textContent+=' · Zoom in to load tiles';return;}

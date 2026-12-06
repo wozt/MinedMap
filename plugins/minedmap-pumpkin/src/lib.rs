@@ -13,12 +13,21 @@ fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/j
 fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0011.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),
         "/leaflet.css"=>Response::new("200 OK","text/css; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.css").as_slice()),
         "/status.json"=>json(capture.status_json()),
         _=>{
             let parts:Vec<_>=path.split('/').collect();
+            if let ["","biome",dim,x,z]=parts.as_slice(){
+                if let (Ok(x),Some(z))=(x.parse::<i32>(),z.strip_suffix(".json").and_then(|v|v.parse::<i32>().ok())){
+                    if let Some(k)=Key::new(dim,&x.div_euclid(16).to_string(),&z.div_euclid(16).to_string()){
+                        let biome=capture.cache.as_ref().and_then(|c|c.biome(k,x.rem_euclid(16) as usize,z.rem_euclid(16) as usize));
+                        return json(serde_json::json!({"biome":biome,"x":x,"z":z}));
+                    }
+                }
+                return Response::text("400 Bad Request","Invalid biome coordinates");
+            }
             if let ["","index",dim,x0,z0,x1,z1]=parts.as_slice(){
                 if let Some(z1)=z1.strip_suffix(".json"){
                     if let (Some(lo),Some(hi))=(Key::new(dim,x0,z0),Key::new(dim,x1,z1)){
@@ -41,7 +50,7 @@ fn route(capture:&Capture,path:&str)->Response{
 struct MinedMapPlugin{task:Mutex<Option<u32>>,state:Arc<Mutex<Option<State>>>}
 impl Plugin for MinedMapPlugin{
     fn new()->Self{Self{task:Mutex::new(None),state:Arc::new(Mutex::new(None))}}
-    fn metadata(&self)->PluginMetadata{PluginMetadata{name:"minedmap-pumpkin".into(),version:"0.1.2".into(),authors:vec!["wozt".into()],description:"MinedMap progressive multidimension live map".into(),dependencies:vec![],permissions:vec!["network.tcp.bind".into(),"fs.read.data".into(),"fs.write.data".into()]}}
+    fn metadata(&self)->PluginMetadata{PluginMetadata{name:"minedmap-pumpkin".into(),version:"0.1.3".into(),authors:vec!["wozt".into()],description:"MinedMap progressive multidimension live map".into(),dependencies:vec![],permissions:vec!["network.tcp.bind".into(),"fs.read.data".into(),"fs.write.data".into()]}}
     fn on_load(&self,context:Context)->pumpkin_plugin_api::Result<()>{
         let config=PluginWebConfig::from_env().map_err(|e|e.to_string())?;
         let capture=Capture::from_env(&PathBuf::from(context.get_data_folder()))?;

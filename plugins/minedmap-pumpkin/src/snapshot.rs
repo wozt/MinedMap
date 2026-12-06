@@ -41,12 +41,12 @@ fn player_chunk(v:f64)->Option<i32> { if v.is_finite() && v.abs() <= 30_000_000.
 struct Work {
     key: Key, min_y: i32, max_y: i32, column: usize, y: Option<i32>,
     gap: bool, surface: bool, light: u8, layer: LayerData,
-    biome_list: Vec<minedmap::resource::Biome>, unknown: bool,
+    biome_list: Vec<minedmap::resource::Biome>, biome_names: Vec<String>, unknown: bool,
 }
 impl Work {
-    fn new(key:Key,min_y:i32,max_y:i32)->Self { Self {key,min_y,max_y,column:0,y:None,gap:false,surface:false,light:0,layer:LayerData::default(),biome_list:Vec::new(),unknown:false} }
+    fn new(key:Key,min_y:i32,max_y:i32)->Self { Self {key,min_y,max_y,column:0,y:None,gap:false,surface:false,light:0,layer:LayerData::default(),biome_list:Vec::new(),biome_names:vec![String::new();256],unknown:false} }
     fn finish_column(&mut self) {self.column+=1;self.y=None;self.gap=false;self.surface=false;self.light=0;}
-    fn render(self)->Result<(Vec<u8>,Vec<u8>),String> {
+    fn render(self)->Result<(Vec<u8>,Vec<u8>,Vec<String>),String> {
         let lx=self.key.x.rem_euclid(32) as usize; let lz=self.key.z.rem_euclid(32) as usize;
         let coords=ChunkCoords{x:ChunkX::new(lx),z:ChunkZ::new(lz)};
         let mut region=ProcessedRegion::default(); region.biome_list=self.biome_list;
@@ -54,7 +54,7 @@ impl Work {
         let light=render_chunk_lightmap(self.layer.block_light);
         let map=render_map(&region,|_,_|None);
         let map=image::imageops::crop_imm(&map,lx as u32*16,lz as u32*16,16,16).to_image();
-        Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?))
+        Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?,self.biome_names))
     }
     // One position per iteration, with bounded additional calls on new IDs and surfaces.
     fn step(&mut self,chunk:&Chunk,budget:usize,blocks:&BlockTypes,biomes:&BiomeTypes,names:&mut HashMap<u16,(String,Option<BlockColor>)>) {
@@ -75,6 +75,7 @@ impl Work {
                         self.surface=true;
                         self.layer.blocks[coords]=Some(c);
                         let biome=biome_name(&format!("{:?}",chunk.get_biome(pos())));
+                        self.biome_names[self.column]=biome.clone();
                         let b=*biomes.get(&biome).unwrap_or_else(||{self.unknown=true;biomes.get_fallback()});
                         let i=if let Some(i)=self.biome_list.iter().position(|v|*v==b){i}else{self.biome_list.push(b);self.biome_list.len()-1};
                         self.layer.biomes[coords]=NonZeroU16::new((i+1) as u16);
@@ -92,7 +93,7 @@ pub struct Capture {
     pub budget:usize, radius:i32, refresh:u64, nether_y:i32, root:PathBuf, world:Option<String>,
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],
     work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
-    blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32),
+    blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32), online:usize, matching:usize, probes:u64, misses:u64, completed:u64,
 }
 impl Capture {
     pub fn from_env(root:&Path)->Result<Self,String> {
@@ -103,27 +104,41 @@ impl Capture {
         let fallback=(env_int("MINEDMAP_CHUNK_X",0i32)?,env_int("MINEDMAP_CHUNK_Z",0i32)?);
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
-        Ok(Self{budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback})
+        Ok(Self{budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0011","online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn refresh_queue(&mut self,server:&Server) {
         let mut targets=Vec::new(); let mut seen=HashSet::new();
         let Some(world_id)=self.world.as_deref() else{return;};
-        for p in server.get_all_players().into_iter().take(16) {
+        let players=server.get_all_players(); self.online=players.len(); self.matching=0;
+        for p in players.into_iter().take(16) {
             let w=p.get_world();if w.get_id()!=world_id {continue;}
             let Some(dim)=dimension(&w.get_dimension()) else{continue;};
             let (x,_,z)=p.get_position();let (Some(x),Some(z))=(player_chunk(x),player_chunk(z)) else{continue;};
-            self.centers[dim]=Some((x,z));
+            self.matching+=1; self.centers[dim]=Some((x,z));
             for dz in -self.radius..=self.radius {for dx in -self.radius..=self.radius {
                 let k=Key{dim,x:x+dx,z:z+dz}; if valid(k.x,k.z)&&seen.insert(k){targets.push((dx.abs().max(dz.abs()),k));}
             }}
         }
         // Retain a configured seed only when no player is present. Never load it.
-        if targets.is_empty(){let k=Key{dim:0,x:self.fallback.0,z:self.fallback.1};targets.push((0,k));}
+        if targets.is_empty(){
+            // Probe each dimension's actual spawn neighbourhood, without loading chunks.
+            for w in server.get_all_worlds(){
+                if w.get_id()!=world_id {continue;}
+                let Some(dim)=dimension(&w.get_dimension()) else{continue;};
+                let spawn=w.get_spawn_location().pos;
+                let (x,z)=(spawn.x.div_euclid(16),spawn.z.div_euclid(16));
+                self.centers[dim]=Some((x,z));
+                for dz in -self.radius..=self.radius {for dx in -self.radius..=self.radius {
+                    let k=Key{dim,x:x+dx,z:z+dz};if valid(k.x,k.z)&&seen.insert(k){targets.push((dx.abs().max(dz.abs()),k));}
+                }}
+            }
+            let k=Key{dim:0,x:self.fallback.0,z:self.fallback.1};if seen.insert(k){targets.push((0,k));}
+        }
         let Some(cache)=&self.cache else{return;};
         targets.sort_by_key(|(distance,k)|(cache.has(*k),*distance,*k));
         self.queue=targets.into_iter().map(|(_,k)|k).filter(|k|self.work.as_ref().is_none_or(|w|w.key!=*k)&&self.attempted.get(k).is_none_or(|t| self.tick.saturating_sub(*t)>=if cache.has(*k){self.refresh}else{100})).collect();
@@ -154,13 +169,14 @@ impl Capture {
         let Some(mut work)=self.work.take() else{return;};let key=work.key;
         let Some(world)=server.get_all_worlds().into_iter().find(|w|self.world.as_deref()==Some(w.get_id().as_str())&&dimension(&w.get_dimension())==Some(key.dim)) else {self.status="waiting_for_dimension";return;};
         if world.get_min_y()!=work.min_y {self.status="unsupported_height";return;}
-        let Some(chunk)=world.get_chunk(key.x,key.z) else {self.status="waiting_for_loaded_chunks";return;};
+        self.probes=self.probes.saturating_add(1);
+        let Some(chunk)=world.get_chunk(key.x,key.z) else {self.misses=self.misses.saturating_add(1);self.status="waiting_for_loaded_chunks";return;};
         self.status="sampling";
         work.step(&chunk,self.budget,&self.blocks,&self.biomes,&mut self.names);
         if work.column<256{self.work=Some(work);return;}
         let unknown=work.unknown;
-        match work.render().and_then(|(map,light)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light)){
-            Ok(())=>{self.status="ready";self.attempted.insert(key,self.tick);tracing::debug!("MinedMap: rendered {} ({},{}) unknown={}",DIMENSIONS[key.dim],key.x,key.z,unknown);},
+        match work.render().and_then(|(map,light,names)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light,&names)){
+            Ok(())=>{self.completed=self.completed.saturating_add(1);self.status="ready";self.attempted.insert(key,self.tick);tracing::debug!("MinedMap: rendered {} ({},{}) unknown={}",DIMENSIONS[key.dim],key.x,key.z,unknown);},
             Err(e)=>{self.status="render_error";tracing::warn!("MinedMap tile: {e}");}
         }
     }
