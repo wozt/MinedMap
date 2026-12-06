@@ -1,0 +1,35 @@
+//! Optional 4x4 top-face texture atlas. No game assets bundled.
+use std::{collections::HashMap,fs,io::Read,path::Path};
+use image::{Rgba,RgbaImage};
+use minedmap::{render::ProcessedChunk,resource::{BlockFlag,needs_biome},types::{LayerBlockCoords,BlockX,BlockZ}};
+const SIZE:u32=4;
+pub struct Atlas { tiles:HashMap<String,Vec<u8>> }
+impl Atlas {
+    pub fn load(path:&Path)->Result<Self,String>{
+        let f=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{tracing::info!("MinedMap: no textures.json; using classic colours");return Ok(Self{tiles:HashMap::new()});},Err(e)=>return Err(e.to_string())};
+        let mut bytes=Vec::new();f.take(16*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
+        let tiles:HashMap<String,Vec<u8>>=serde_json::from_slice(&bytes).map_err(|e|format!("Invalid texture atlas: {e}"))?;
+        if tiles.len()>10000||tiles.iter().any(|(k,v)|k.len()>200||v.len()!=64){return Err("Invalid 4x4 texture atlas entries".into());}
+        tracing::info!("MinedMap: {} block textures loaded (4x4)",tiles.len());Ok(Self{tiles})
+    }
+    pub fn len(&self)->usize{self.tiles.len()}
+    pub fn scale(&self)->u32{if self.tiles.is_empty(){1}else{SIZE}}
+    pub fn apply(&self,base:RgbaImage,chunk:&ProcessedChunk,names:&[String])->RgbaImage{
+        if self.tiles.is_empty(){return base;}
+        let mut out=RgbaImage::new(16*SIZE,16*SIZE);
+        for z in 0..16u32{for x in 0..16u32{
+            let p=base.get_pixel(x,z).0; if p[3]==0{continue;}
+            let coord=|x,z|LayerBlockCoords{x:BlockX::new(x),z:BlockZ::new(z)};
+            let c=coord(x,z);let color=chunk.blocks[c];
+            let h=chunk.depths[c].map(|v|v.0);let n=chunk.depths[coord(x,z.saturating_sub(1))].map(|v|v.0);let w=chunk.depths[coord(x.saturating_sub(1),z)].map(|v|v.0);
+            let shade=match (h,n,w){(Some(h),Some(n),Some(w))=> (1.0+((h-n) as f32+(h-w) as f32)*0.035).clamp(0.75,1.22),_=>1.0};
+            let tile=names.get((z*16+x) as usize).and_then(|n|self.tiles.get(n.strip_prefix("minecraft:").unwrap_or(n)));
+            let tint=color.is_some_and(|c|needs_biome(c)||c.is(BlockFlag::Water));
+            let mean=tile.map(|t|t.chunks_exact(4).map(|p|(p[0] as f32+p[1] as f32+p[2] as f32)/3.0).sum::<f32>()/16.0).unwrap_or(1.0).max(1.0);
+            for ty in 0..SIZE{for tx in 0..SIZE{let mut rgb=[0u8;4];rgb[3]=p[3];
+                for ch in 0..3{let base=p[ch] as f32;let v=if let Some(t)=tile{let i=((ty*SIZE+tx)*4) as usize;let alpha=t[i+3] as f32/255.0;let lum=(t[i] as f32+t[i+1] as f32+t[i+2] as f32)/3.0;let tex=if tint{base*(lum/mean).clamp(0.45,1.65)}else{0.25*base+0.75*t[i+ch] as f32};base*(1.0-alpha)+tex*alpha}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
+                out.put_pixel(x*SIZE+tx,z*SIZE+ty,Rgba(rgb));
+            }}
+        }}out
+    }
+}

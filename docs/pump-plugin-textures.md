@@ -1,0 +1,5 @@
+# Patch 0013 — optional texture atlas
+
+Generate a private atlas from a Minecraft client JAR or resource pack with `python3 tools/generate_texture_atlas.py CLIENT.jar textures.json` (python3-pil). Copy textures.json into plugins/data/minedmap-pumpkin and restart. Missing atlas preserves classic rendering. Existing archives remain compatible; old chunks are enlarged with nearest-neighbour until rerendered. New chunks use 4×4 pixels per block and a basic local height shade. Top-face selection uses filename heuristics, not blockstate/model geometry. Biome colours tint the texture. Legacy NBT or unmatched textures retain the old colour. No game assets are bundled or committed. Preview encoding at 2048×2048 can exceed the scheduler budget; benchmark before large jobs.
+
+Fullrender still requires a staged snapshot (see pump-plugin-offline.md). Run staging without --check after checking available space, while the Minecraft server is stopped. The new status fields snapshot_ready and texture_count diagnose configuration.

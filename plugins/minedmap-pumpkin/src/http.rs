@@ -3,8 +3,8 @@ use std::{io::{self, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}};
 
 const MAX_CLIENTS: usize = 8;
 const MAX_HEADER: usize = 8192;
-const MAX_AGE: u64 = 200;
-const WRITE_BUDGET: usize = 16384;
+const MAX_AGE: u64 = 1200;
+const WRITE_BUDGET: usize = 65536;
 
 pub struct Response {
     status: &'static str,

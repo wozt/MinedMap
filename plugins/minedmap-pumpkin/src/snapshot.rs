@@ -5,6 +5,7 @@ use minedmap::{render::{ProcessedChunk, ProcessedRegion, render_map_chunk, rende
 use pumpkin_plugin_api::{Server, common::BlockPos, world::Chunk};
 use crate::cache::{Cache, Key, DIMENSIONS};
 use crate::offline::{Job,Radius};
+use crate::texture::Atlas;
 
 fn env_int<T: std::str::FromStr>(name: &str, default: T) -> Result<T,String> {
     match std::env::var(name) {
@@ -42,18 +43,19 @@ fn player_chunk(v:f64)->Option<i32> { if v.is_finite() && v.abs() <= 30_000_000.
 struct Work {
     key: Key, min_y: i32, max_y: i32, column: usize, y: Option<i32>,
     gap: bool, surface: bool, light: u8, layer: LayerData,
-    biome_list: Vec<minedmap::resource::Biome>, biome_names: Vec<String>, unknown: bool,
+    biome_list: Vec<minedmap::resource::Biome>, biome_names: Vec<String>, surface_names: Vec<String>, unknown: bool,
 }
 impl Work {
-    fn new(key:Key,min_y:i32,max_y:i32)->Self { Self {key,min_y,max_y,column:0,y:None,gap:false,surface:false,light:0,layer:LayerData::default(),biome_list:Vec::new(),biome_names:vec![String::new();256],unknown:false} }
+    fn new(key:Key,min_y:i32,max_y:i32)->Self { Self {key,min_y,max_y,column:0,y:None,gap:false,surface:false,light:0,layer:LayerData::default(),biome_list:Vec::new(),biome_names:vec![String::new();256],surface_names:vec![String::new();256],unknown:false} }
     fn finish_column(&mut self) {self.column+=1;self.y=None;self.gap=false;self.surface=false;self.light=0;}
-    fn render(self)->Result<(Vec<u8>,Vec<u8>,Vec<String>),String> {
+    fn render(self,atlas:&Atlas)->Result<(Vec<u8>,Vec<u8>,Vec<String>),String> {
         let lx=self.key.x.rem_euclid(32) as usize; let lz=self.key.z.rem_euclid(32) as usize;
         let coords=ChunkCoords{x:ChunkX::new(lx),z:ChunkZ::new(lz)};
         let mut region=ProcessedRegion::default(); region.biome_list=self.biome_list;
         region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:self.layer.blocks,biomes:self.layer.biomes,depths:self.layer.depths}));
         let light=render_chunk_lightmap(self.layer.block_light);
         let map=render_map_chunk(&region,coords);
+        let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),&self.surface_names);
         Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?,self.biome_names))
     }
     // One position per iteration, with bounded additional calls on new IDs and surfaces.
@@ -73,6 +75,7 @@ impl Work {
                 if let Some(c)=color.filter(|c|c.is(BlockFlag::Opaque)) {
                     if !self.surface {
                         self.surface=true;
+                        self.surface_names[self.column]=name.clone();
                         self.layer.blocks[coords]=Some(c);
                         let biome=biome_name(&format!("{:?}",chunk.get_biome(pos())));
                         self.biome_names[self.column]=biome.clone();
@@ -94,7 +97,7 @@ pub struct Capture {
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],
     work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
     blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32), online:usize, matching:usize, probes:u64, misses:u64, completed:u64,
-    offline:Option<Job>,last_offline:Option<serde_json::Value>,paused:bool,offline_budget:usize,offline_ms:u64,
+    atlas:Atlas, offline:Option<Job>,last_offline:Option<serde_json::Value>,paused:bool,offline_budget:usize,offline_ms:u64,
 }
 impl Capture {
     pub fn from_env(root:&Path)->Result<Self,String> {
@@ -107,12 +110,13 @@ impl Capture {
         let fallback=(env_int("MINEDMAP_CHUNK_X",0i32)?,env_int("MINEDMAP_CHUNK_Z",0i32)?);
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
-        Ok(Self{budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms})
+        let atlas=Atlas::load(&root.join("textures.json"))?;
+        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0012","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0013","texture_count":self.atlas.len(),"snapshot_ready":self.root.join("offline/world.txt").is_file() && self.root.join("offline/pump-5023.tsv").is_file(),"paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     pub fn matches_world(&self,id:&str)->bool{self.world.as_deref()==Some(id)}
     pub fn set_paused(&mut self,paused:bool){self.paused=paused;self.status=if paused{"paused"}else{"idle"};}
@@ -165,7 +169,7 @@ impl Capture {
             if self.world.is_none(){self.world=worlds.iter().find(|w|w.get_dimension()=="minecraft:overworld").map(|w|w.get_id());}
             let Some(id)=self.world.as_deref() else {self.status="waiting_for_world";return;};
             if !worlds.iter().any(|w|w.get_id()==id){self.status="waiting_for_world";return;}
-            match Cache::open(&self.root,id,self.nether_y){Ok(c)=>{self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
+            match Cache::open(&self.root,id,self.nether_y){Ok(mut c)=>{c.set_scale(self.atlas.scale());self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
         if let Some(cache)=self.cache.as_mut(){cache.migrate_one();cache.preview_step();}
         if self.paused{self.status="paused";return;}
@@ -173,7 +177,7 @@ impl Capture {
             // Cap both completed units and elapsed time. One difficult chunk can
             // exceed the soft time budget; never render a whole region in one call.
             let start=std::time::Instant::now();let mut finished=false;
-            for _ in 0..self.offline_budget{if job.step(self.cache.as_mut().expect("cache initialized"),&self.blocks,&self.biomes,self.nether_y){finished=true;break;}if start.elapsed()>=std::time::Duration::from_millis(self.offline_ms){break;}}
+            for _ in 0..self.offline_budget{if job.step(self.cache.as_mut().expect("cache initialized"),&self.blocks,&self.biomes,self.nether_y,&self.atlas){finished=true;break;}if start.elapsed()>=std::time::Duration::from_millis(self.offline_ms){break;}}
             if finished{let mut status=job.status();status["result"]=serde_json::json!(if job.errors==0{"complete"}else{"complete_with_errors"});tracing::info!("MinedMap offline render finished: {status}");self.last_offline=Some(status);self.offline=None;self.attempted.clear();self.status="idle";}
             return;
         }
@@ -197,7 +201,7 @@ impl Capture {
         work.step(&chunk,self.budget,&self.blocks,&self.biomes,&mut self.names);
         if work.column<256{self.work=Some(work);return;}
         let unknown=work.unknown;
-        match work.render().and_then(|(map,light,names)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light,&names)){
+        match work.render(&self.atlas).and_then(|(map,light,names)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light,&names)){
             Ok(())=>{self.completed=self.completed.saturating_add(1);self.status="ready";self.attempted.insert(key,self.tick);tracing::debug!("MinedMap: rendered {} ({},{}) unknown={}",DIMENSIONS[key.dim],key.x,key.z,unknown);},
             Err(e)=>{self.status="render_error";tracing::warn!("MinedMap tile: {e}");}
         }
