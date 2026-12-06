@@ -97,7 +97,7 @@ pub struct Capture {
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],
     work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
     blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32), online:usize, matching:usize, probes:u64, misses:u64, completed:u64,
-    atlas:Atlas, offline:Option<Job>,last_offline:Option<serde_json::Value>,paused:bool,offline_budget:usize,offline_ms:u64,
+    atlas:Atlas, offline:Option<Job>,last_offline:Option<serde_json::Value>,paused:bool,offline_budget:usize,offline_ms:u64,players:serde_json::Value,
 }
 impl Capture {
     pub fn from_env(root:&Path)->Result<Self,String> {
@@ -111,12 +111,12 @@ impl Capture {
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
         let atlas=Atlas::load(&root.join("textures.json"))?;
-        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms})
+        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,players:serde_json::json!([])})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0013","texture_count":self.atlas.len(),"snapshot_ready":self.root.join("offline/world.txt").is_file() && self.root.join("offline/pump-5023.tsv").is_file(),"paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0014","players":self.players,"texture_count":self.atlas.len(),"snapshot_ready":self.root.join("offline/world.txt").is_file() && self.root.join("offline/pump-5023.tsv").is_file(),"paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     pub fn matches_world(&self,id:&str)->bool{self.world.as_deref()==Some(id)}
     pub fn set_paused(&mut self,paused:bool){self.paused=paused;self.status=if paused{"paused"}else{"idle"};}
@@ -171,7 +171,10 @@ impl Capture {
             if !worlds.iter().any(|w|w.get_id()==id){self.status="waiting_for_world";return;}
             match Cache::open(&self.root,id,self.nether_y){Ok(mut c)=>{c.set_scale(self.atlas.scale());self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
-        if let Some(cache)=self.cache.as_mut(){cache.migrate_one();cache.preview_step();}
+        if self.tick%20==1 {self.players=crate::players::snapshot(&server,self.world.as_deref());}
+        let tps=server.get_tps();let healthy=!tps.is_finite()||tps<=0.0||tps>=18.0;
+        if let Some(cache)=self.cache.as_mut(){if healthy{cache.migrate_one();cache.zoom_step();}}
+        if !healthy && self.offline.is_some(){self.status="waiting_for_tps";return;}
         if self.paused{self.status="paused";return;}
         if let Some(job)=self.offline.as_mut(){self.status="offline_render";
             // Cap both completed units and elapsed time. One difficult chunk can
