@@ -27,11 +27,14 @@ jobs:
         with:
           workspaces: plugins/minedmap-pumpkin -> target
           key: pumpkin-wasip2-v1
+      - name: Install atlas generator dependency
+        run: sudo apt-get update && sudo apt-get install -y python3-pil
       - name: Build locked WASM
         run: |
           bash plugins/minedmap-pumpkin/build.sh
           test -s dist/minedmap-pumpkin.wasm
           git diff --exit-code -- plugins/minedmap-pumpkin/Cargo.lock
+          cp plugins/minedmap-pumpkin/generated/{textures.json,LICENSE-textures.md,UPSTREAM-README.md,TEXTURE-NOTICE.txt} dist/
       - name: Fetch and verify latest tested Pumpkin release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,7 +51,7 @@ jobs:
       - name: Record source and checksum
         run: |
           git rev-parse HEAD > dist/minedmap-source.txt
-          (cd dist; sha256sum minedmap-pumpkin.wasm > checksums.sha256)
+          (cd dist; sha256sum minedmap-pumpkin.wasm textures.json LICENSE-textures.md UPSTREAM-README.md TEXTURE-NOTICE.txt > checksums.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: minedmap-pumpkin-wasm
@@ -57,6 +60,10 @@ jobs:
             dist/checksums.sha256
             dist/pumpkin-release.txt
             dist/minedmap-source.txt
+            dist/textures.json
+            dist/LICENSE-textures.md
+            dist/UPSTREAM-README.md
+            dist/TEXTURE-NOTICE.txt
           if-no-files-found: error
   publish:
     needs: build
@@ -85,4 +92,4 @@ jobs:
             echo 'Release already exists; no overwrite'; exit 0
           fi
           printf 'MinedMap source: %s\nTested Pumpkin release: %s\nWASM component: wasm32-wasip2. Empty-world startup and HTTP smoke test passed.\n' "$source" "$server" > notes.md
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$source" --title "MinedMap Pumpkin ${source:0:12}" --notes-file notes.md --latest dist/minedmap-pumpkin.wasm dist/checksums.sha256 dist/pumpkin-release.txt dist/minedmap-source.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$source" --title "MinedMap Pumpkin ${source:0:12}" --notes-file notes.md --latest dist/minedmap-pumpkin.wasm dist/checksums.sha256 dist/pumpkin-release.txt dist/minedmap-source.txt dist/textures.json dist/LICENSE-textures.md dist/UPSTREAM-README.md dist/TEXTURE-NOTICE.txt

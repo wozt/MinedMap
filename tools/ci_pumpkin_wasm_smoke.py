@@ -52,6 +52,8 @@ MINEDMAP_BIND = "127.0.0.1"
                         status = json.load(response)
                     assert status["source_backend"] == "pumpkin-saved-world", status
                     assert "offline_sources" in status, status
+                    assert status["texture_source"] == "embedded", status
+                    assert status["texture_count"] >= 500, status
                     print("MinedMap status:", json.dumps(status), flush=True)
                     break
                 except (OSError, ValueError):

@@ -1,16 +1,36 @@
-//! Optional 4x4 top-face texture atlas. No game assets bundled.
+//! Embedded libre 4x4 atlas with optional local override.
 use std::{collections::HashMap,fs,io::Read,path::Path};
 use image::{Rgba,RgbaImage};
 use minedmap::{render::ProcessedChunk,resource::{BlockFlag,needs_biome},types::{LayerBlockCoords,BlockX,BlockZ}};
 const SIZE:u32=4;
-pub struct Atlas { tiles:HashMap<String,Vec<u8>> }
+#[cfg(target_arch="wasm32")]
+const EMBEDDED:&[u8]=include_bytes!("../generated/textures.json");
+#[cfg(not(target_arch="wasm32"))]
+const EMBEDDED:&[u8]=b"{}";
+pub struct Atlas { tiles:HashMap<String,Vec<u8>>, source:&'static str, fingerprint:u64 }
 impl Atlas {
     pub fn load(path:&Path)->Result<Self,String>{
-        let f=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{tracing::info!("MinedMap: no textures.json; using classic colours");return Ok(Self{tiles:HashMap::new()});},Err(e)=>return Err(e.to_string())};
-        let mut bytes=Vec::new();f.take(16*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
+        let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"auto".into());
+        let (bytes,source)=match mode.as_str(){
+            "classic"=>(b"{}".to_vec(),"classic"),
+            "embedded"=>(EMBEDDED.to_vec(),"embedded"),
+            "auto"|"custom"=>match fs::File::open(path){
+                Ok(f)=>{let mut b=Vec::new();f.take(16*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;(b,"custom")},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound && mode=="auto"=>(EMBEDDED.to_vec(),"embedded"),
+                Err(e)=>return Err(e.to_string()),
+            },
+            _=>return Err("Invalid MINEDMAP_TEXTURE_MODE (auto, embedded, custom, classic)".into()),
+        };
+        if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
         let tiles:HashMap<String,Vec<u8>>=serde_json::from_slice(&bytes).map_err(|e|format!("Invalid texture atlas: {e}"))?;
         if tiles.len()>10000||tiles.iter().any(|(k,v)|k.len()>200||v.len()!=64){return Err("Invalid 4x4 texture atlas entries".into());}
-        tracing::info!("MinedMap: {} block textures loaded (4x4)",tiles.len());Ok(Self{tiles})
+        let fingerprint=xxhash_rust::xxh64::xxh64(&bytes,0);
+        let source=if tiles.is_empty(){"classic"}else{source};
+        tracing::info!("MinedMap: {} block textures loaded (4x4), source {}",tiles.len(),source);Ok(Self{tiles,source,fingerprint})
+    }
+    pub fn source(&self)->&str{self.source}
+    pub fn cache_root(&self,root:&Path)->std::path::PathBuf{
+        if self.tiles.is_empty(){root.join("atlas-classic-v2")}else{root.join(format!("atlas-v2-{:016x}",self.fingerprint))}
     }
     pub fn len(&self)->usize{self.tiles.len()}
     pub fn scale(&self)->u32{if self.tiles.is_empty(){1}else{SIZE}}
