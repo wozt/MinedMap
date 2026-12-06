@@ -129,6 +129,15 @@ fn generate(args: &Args, rt: &Runtime) -> Result<()> {
 	MetadataWriter::new(&config, &tiles).run()
 }
 
+/// True for events that can affect rendered terrain or metadata.
+fn relevant_watch_path(path: &std::path::Path) -> bool {
+    path.ends_with("level.dat") || path.ends_with("level.dat_old")
+        || path.extension() == Some("mcu".as_ref())
+        || (path.extension() == Some("pump".as_ref())
+            || path.extension() == Some("mca".as_ref()))
+            && path.parent().is_some_and(|p| p.ends_with("region"))
+}
+
 /// Creates a file watcher for the
 fn create_watcher(args: &Args) -> Result<(RecommendedWatcher, Receiver<()>)> {
 	let (tx, rx) = mpsc::sync_channel::<()>(1);
@@ -141,21 +150,10 @@ fn create_watcher(args: &Args) -> Result<(RecommendedWatcher, Receiver<()>)> {
 				return;
 			}
 		};
-		let notify::EventKind::Modify(modify_kind) = event.kind else {
-			return;
-		};
-		if !matches!(
-			modify_kind,
-			notify::event::ModifyKind::Data(_)
-				| notify::event::ModifyKind::Name(notify::event::RenameMode::To)
-		) {
+		if !matches!(event.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_) | notify::EventKind::Any) {
 			return;
 		}
-		if !event
-			.paths
-			.iter()
-			.any(|path| path.ends_with("level.dat") || path.extension() == Some("mcu".as_ref()))
-		{
+		if !event.paths.iter().any(|path| relevant_watch_path(path)) {
 			return;
 		}
 		let _ = tx.try_send(());
@@ -167,14 +165,16 @@ fn create_watcher(args: &Args) -> Result<(RecommendedWatcher, Receiver<()>)> {
 /// Watches the data directory for changes, returning when a change has happened
 fn wait_watcher(args: &Args, watch_channel: &Receiver<()>) -> Result<()> {
 	info!("Watching for changes...");
-	let () = watch_channel
-		.recv()
-		.context("Failed to read watch event channel")?;
-	info!("Change detected.");
-
-	thread::sleep(args.watch_delay);
-
-	let _ = watch_channel.try_recv();
+	// Periodic rescan also covers missed filesystem notifications.
+	match watch_channel.recv_timeout(Duration::from_secs(60)) {
+		Ok(()) => {
+			info!("Change detected.");
+			thread::sleep(args.watch_delay);
+			let _ = watch_channel.try_recv();
+		}
+		Err(mpsc::RecvTimeoutError::Timeout) => info!("Periodic region rescan."),
+		Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Watch event channel disconnected"),
+	}
 
 	Ok(())
 }
@@ -207,20 +207,49 @@ pub fn cli() -> Result<()> {
 
 	let watch = args.watch.then(|| create_watcher(&args)).transpose()?;
 
-	pool.install(|| generate(&args, &rt))?;
+	let initial = pool.install(|| generate(&args, &rt));
 
 	let Some((_watcher, watch_channel)) = watch else {
-		// watch mode disabled
-		return Ok(());
+		return initial;
 	};
+	let mut retry = initial.is_err();
+	if let Err(err) = initial {
+		warn!("Initial generation failed; will retry: {err:#}");
+	}
 
 	if num_threads != num_threads_initial {
 		pool = setup_threads(num_threads)?;
 	}
 	pool.install(move || {
 		loop {
-			wait_watcher(&args, &watch_channel)?;
-			generate(&args, &rt)?;
+			if retry {
+				thread::sleep(args.watch_delay.max(Duration::from_secs(1)));
+			} else {
+				wait_watcher(&args, &watch_channel)?;
+			}
+			retry = match generate(&args, &rt) {
+				Ok(()) => false,
+				Err(err) => {
+					warn!("Generation failed; will retry: {err:#}");
+					true
+				}
+			};
 		}
 	})
+}
+
+#[cfg(test)]
+mod pump_watch_tests {
+    use super::relevant_watch_path;
+    use std::path::Path;
+
+    #[test]
+    fn terrain_watch_paths() {
+        for path in ["world/region/r.0.0.pump", "world/region/r.0.0.mca", "world/level.dat", "world/region/c.0.0.mcu"] {
+            assert!(relevant_watch_path(Path::new(path)), "{path}");
+        }
+        for path in ["world/entities/r.0.0.pump", "world/poi/r.0.0.mca", "world/region/r.0.0.tmp"] {
+            assert!(!relevant_watch_path(Path::new(path)), "{path}");
+        }
+    }
 }

@@ -114,6 +114,28 @@ impl Default for SingleRegionData {
 	}
 }
 
+/// Detect common concurrent modifications and atomic file replacement.
+#[derive(Debug, PartialEq, Eq)]
+struct InputStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl InputStamp {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: meta.len(), modified: meta.modified()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 /// Handles processing for a single region
 struct SingleRegionProcessor<'a> {
 	/// Numeric registry for Pump inputs.
@@ -132,6 +154,8 @@ struct SingleRegionProcessor<'a> {
 	lightmap_path: PathBuf,
 	/// Processed entity output filename
 	entities_path: PathBuf,
+	/// Identity of the Pump input at the beginning of processing.
+	pump_stamp: Option<InputStamp>,
 	/// Timestamp of last modification of input file
 	input_timestamp: SystemTime,
 	/// Timestamp of last modification of processed region output file (if valid)
@@ -154,7 +178,13 @@ impl<'a> SingleRegionProcessor<'a> {
 	/// Initializes a [SingleRegionProcessor]
 	fn new(processor: &'a RegionProcessor<'a>, coords: TileCoords) -> Result<Self> {
 		let input_path = processor.config.region_path(coords);
-		let mut input_timestamp = fs::modified_timestamp(&input_path)?;
+		let pump_stamp = if input_path.extension() == Some(OsStr::new("pump")) {
+			Some(InputStamp::read(&input_path)?)
+		} else { None };
+		let mut input_timestamp = match &pump_stamp {
+			Some(stamp) => stamp.modified,
+			None => fs::modified_timestamp(&input_path)?,
+		};
 		if input_path.extension() == Some(OsStr::new("pump")) {
 			anyhow::ensure!(!input_path.with_extension("mca").is_file(), "Both Anvil and Pump exist for {:?}; remove ambiguity before rendering", coords);
 			let registry_path = processor.config.pump_registry.as_ref().context("Pump input requires --pump-registry PATH")?;
@@ -183,6 +213,7 @@ impl<'a> SingleRegionProcessor<'a> {
 			output_path,
 			lightmap_path,
 			entities_path,
+			pump_stamp,
 			input_timestamp,
 			output_timestamp,
 			lightmap_timestamp,
@@ -353,7 +384,14 @@ impl<'a> SingleRegionProcessor<'a> {
 
 		let mut data = SingleRegionData::default();
 
-		if let Err(err) = self.process_chunks(&mut data) {
+		let result = self.process_chunks(&mut data).and_then(|()| {
+			if let Some(before) = &self.pump_stamp {
+				anyhow::ensure!(&InputStamp::read(&self.input_path)? == before,
+					"Pump region changed during read: {}", self.input_path.display());
+			}
+			Ok(())
+		});
+		if let Err(err) = result {
 			if self.output_timestamp.is_some()
 				&& self.lightmap_timestamp.is_some()
 				&& self.entities_timestamp.is_some()
@@ -481,6 +519,9 @@ impl<'a> RegionProcessor<'a> {
 				"\n",
 			));
 		}
+
+		anyhow::ensure!(status[Status::ErrorOk] + status[Status::ErrorMissing] == 0,
+			"Incomplete region pass; retry before rendering tiles");
 
 		// Sort regions in a zig-zag pattern to optimize cache usage
 		regions.sort_unstable_by_key(|&TileCoords { x, z }| (x, if x % 2 == 0 { z } else { -z }));
