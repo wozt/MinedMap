@@ -133,6 +133,8 @@ pub enum TileKind {
 /// Common configuration based on command line arguments
 #[derive(Debug)]
 pub struct Config {
+	/// Registry TSV for Pump input.
+	pub pump_registry: Option<PathBuf>,
 	/// Path of input region directory
 	pub region_dir: PathBuf,
 	/// Path of input `level.dat` file
@@ -190,6 +192,7 @@ impl Config {
 			Self::sign_transforms(args).context("Failed to parse sign transforms")?;
 
 		Ok(Config {
+			pump_registry: args.pump_registry.clone(),
 			region_dir,
 			level_dat_path,
 			level_dat_old_path,
@@ -241,8 +244,9 @@ impl Config {
 
 	/// Constructs the path to an input region file
 	pub fn region_path(&self, coords: TileCoords) -> PathBuf {
-		let filename = coord_filename(coords, "mca");
-		[&self.region_dir, Path::new(&filename)].iter().collect()
+		let pump = self.region_dir.join(coord_filename(coords, "pump"));
+		if pump.is_file() { return pump; }
+		self.region_dir.join(coord_filename(coords, "mca"))
 	}
 
 	/// Constructs the path of an intermediate processed region file

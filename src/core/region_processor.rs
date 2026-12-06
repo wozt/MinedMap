@@ -25,7 +25,7 @@ use crate::{
 /// Parses a filename in the format r.X.Z.mca into the contained X and Z values
 fn parse_region_filename(file_name: &OsStr) -> Option<TileCoords> {
 	let parts: Vec<_> = file_name.to_str()?.split('.').collect();
-	let &["r", x, z, "mca"] = parts.as_slice() else {
+	let &["r", x, z, "mca" | "pump"] = parts.as_slice() else {
 		return None;
 	};
 
@@ -116,6 +116,8 @@ impl Default for SingleRegionData {
 
 /// Handles processing for a single region
 struct SingleRegionProcessor<'a> {
+	/// Numeric registry for Pump inputs.
+	pump_registry: Option<&'a super::pump_adapter::PumpRegistry>,
 	/// Registry of known block types
 	block_types: &'a resource::BlockTypes,
 	/// Registry of known biome types
@@ -152,7 +154,12 @@ impl<'a> SingleRegionProcessor<'a> {
 	/// Initializes a [SingleRegionProcessor]
 	fn new(processor: &'a RegionProcessor<'a>, coords: TileCoords) -> Result<Self> {
 		let input_path = processor.config.region_path(coords);
-		let input_timestamp = fs::modified_timestamp(&input_path)?;
+		let mut input_timestamp = fs::modified_timestamp(&input_path)?;
+		if input_path.extension() == Some(OsStr::new("pump")) {
+			anyhow::ensure!(!input_path.with_extension("mca").is_file(), "Both Anvil and Pump exist for {:?}; remove ambiguity before rendering", coords);
+			let registry_path = processor.config.pump_registry.as_ref().context("Pump input requires --pump-registry PATH")?;
+			input_timestamp = input_timestamp.max(fs::modified_timestamp(registry_path)?);
+		}
 
 		let output_path = processor.config.processed_path(coords);
 		let output_timestamp = fs::read_timestamp(&output_path, REGION_FILE_META_VERSION);
@@ -168,6 +175,7 @@ impl<'a> SingleRegionProcessor<'a> {
 		let entities_needed = Some(input_timestamp) > entities_timestamp;
 
 		Ok(SingleRegionProcessor {
+			pump_registry: processor.pump_registry.as_ref(),
 			block_types: &processor.block_types,
 			biome_types: &processor.biome_types,
 			coords,
@@ -306,6 +314,23 @@ impl<'a> SingleRegionProcessor<'a> {
 
 	/// Processes the chunks of the region
 	fn process_chunks(&self, data: &mut SingleRegionData) -> Result<()> {
+		if self.input_path.extension() == Some(OsStr::new("pump")) {
+			let registry = self.pump_registry.context("Missing Pump registry")?;
+			let region = crate::nbt::region::pump::PumpRegion::new(std::fs::File::open(&self.input_path)?)?;
+			anyhow::ensure!((region.x, region.z) == (self.coords.x, self.coords.z), "Pump region coordinates mismatch");
+			let (rx, rz) = (region.x, region.z);
+			return region.foreach_raw_chunk(|index, bytes| {
+				let (lx, lz) = (index % 32, index / 32);
+				let x = rx.checked_mul(32).and_then(|v| v.checked_add(lx as i32)).context("Chunk X overflow")?;
+				let z = rz.checked_mul(32).and_then(|v| v.checked_add(lz as i32)).context("Chunk Z overflow")?;
+				let chunk = if bytes.starts_with(b"PCHK") {
+					registry.decode(bytes, x, z)?
+				} else {
+					fastnbt::from_bytes::<world::de::Chunk>(bytes).context("Invalid preserved NBT chunk")?
+				};
+				self.process_chunk(data, ChunkCoords { x: ChunkX::new(lx), z: ChunkZ::new(lz) }, chunk)
+			});
+		}
 		crate::nbt::region::from_file(&self.input_path)?.foreach_chunk(
 			|chunk_coords, chunk_data| self.process_chunk(data, chunk_coords, chunk_data),
 		)
@@ -315,14 +340,14 @@ impl<'a> SingleRegionProcessor<'a> {
 	fn run(&self) -> Result<RegionProcessorStatus> {
 		if !self.output_needed && !self.lightmap_needed && !self.entities_needed {
 			debug!(
-				"Skipping unchanged region r.{}.{}.mca",
+				"Skipping unchanged region r.{}.{}",
 				self.coords.x, self.coords.z
 			);
 			return Ok(RegionProcessorStatus::Skipped);
 		}
 
 		debug!(
-			"Processing region r.{}.{}.mca",
+			"Processing region r.{}.{}",
 			self.coords.x, self.coords.z
 		);
 
@@ -369,6 +394,8 @@ impl<'a> SingleRegionProcessor<'a> {
 /// The RegionProcessor builds lightmap tiles as well as processed region data
 /// consumed by subsequent generation steps.
 pub struct RegionProcessor<'a> {
+	/// Optional registry for native Pump input.
+	pump_registry: Option<super::pump_adapter::PumpRegistry>,
 	/// Registry of known block types
 	block_types: resource::BlockTypes,
 	/// Registry of known biome types
@@ -379,17 +406,19 @@ pub struct RegionProcessor<'a> {
 
 impl<'a> RegionProcessor<'a> {
 	/// Constructs a new RegionProcessor
-	pub fn new(config: &'a Config) -> Self {
-		RegionProcessor {
+	pub fn new(config: &'a Config) -> Result<Self> {
+		let pump_registry = config.pump_registry.as_deref().map(super::pump_adapter::PumpRegistry::load).transpose()?;
+		Ok(RegionProcessor {
+			pump_registry,
 			block_types: resource::BlockTypes::default(),
 			biome_types: resource::BiomeTypes::default(),
 			config,
-		}
+		})
 	}
 
 	/// Generates a list of all regions of the input Minecraft save data
 	fn collect_regions(&self) -> Result<Vec<TileCoords>> {
-		Ok(region_iterator(&self.config.region_dir)?.collect())
+		Ok(region_iterator(&self.config.region_dir)?.collect::<std::collections::BTreeSet<_>>().into_iter().collect())
 	}
 
 	/// Processes a single region file

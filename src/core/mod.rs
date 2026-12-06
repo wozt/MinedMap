@@ -5,6 +5,7 @@ mod entity_collector;
 mod metadata_writer;
 mod region_group;
 mod region_processor;
+mod pump_adapter;
 mod tile_collector;
 mod tile_merger;
 mod tile_mipmapper;
@@ -100,6 +101,9 @@ pub struct Args {
 	/// are applied to each line of sign texts separately.
 	#[arg(long)]
 	pub sign_transform: Vec<String>,
+	/// Registry TSV for native Pump worlds (required when .pump regions are present).
+	#[arg(long)]
+	pub pump_registry: Option<PathBuf>,
 	/// Minecraft save directory
 	pub input_dir: PathBuf,
 	/// MinedMap data directory
@@ -118,7 +122,7 @@ fn setup_threads(num_threads: usize) -> Result<ThreadPool> {
 fn generate(args: &Args, rt: &Runtime) -> Result<()> {
 	let config = Config::new(args)?;
 
-	let regions = RegionProcessor::new(&config).run()?;
+	let regions = RegionProcessor::new(&config)?.run()?;
 	TileRenderer::new(&config, rt, &regions).run()?;
 	let tiles = TileMipmapper::new(&config, &regions).run()?;
 	EntityCollector::new(&config, &regions).run()?;
