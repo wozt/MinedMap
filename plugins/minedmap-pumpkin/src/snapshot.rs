@@ -1,23 +1,10 @@
-//! Single loaded vanilla overworld chunk, captured incrementally without forcing loads.
-use std::{collections::HashMap, io::Cursor};
-use fastnbt::{ByteArray, LongArray};
+//! Bounded, read-only capture of loaded chunks near players.
+use std::{collections::{HashMap, HashSet, VecDeque}, io::Cursor, num::NonZeroU16, path::{Path, PathBuf}};
 use image::{DynamicImage, ImageFormat};
-use minedmap::{render::{RegionBuilder, render_map}, resource::{BlockTypes, BiomeTypes}, types::{ChunkCoords, ChunkX, ChunkZ}, world::de};
-use pumpkin_plugin_api::{Server, common::BlockPos};
+use minedmap::{render::{ProcessedChunk, ProcessedRegion, render_map, render_chunk_lightmap}, resource::{BlockColor, BlockFlag, BlockTypes, BiomeTypes}, types::{ChunkCoords, ChunkX, ChunkZ, LayerBlockCoords, BlockX, BlockZ}, world::layer::{BlockHeight, LayerData}};
+use pumpkin_plugin_api::{Server, common::BlockPos, world::Chunk};
+use crate::cache::{Cache, Key, DIMENSIONS};
 
-const MIN_Y: i32 = -64;
-const SECTIONS: usize = 24;
-const CELLS: usize = SECTIONS * 4096;
-
-pub struct Preview { pub map: Vec<u8>, pub light: Vec<u8>, pub unknown: bool }
-
-pub struct Capture {
-    pub x: i32, pub z: i32, pub budget: usize,
-    pub progress: usize, pub status: &'static str,
-    pub preview: Option<Preview>,
-    states: Vec<u16>, light: Vec<i8>, biomes: Vec<String>, names: HashMap<u16, String>,
-    retry: u8,
-}
 fn env_int<T: std::str::FromStr>(name: &str, default: T) -> Result<T,String> {
     match std::env::var(name) {
         Ok(v) => v.trim().parse().map_err(|_| format!("Invalid {name}")),
@@ -25,6 +12,7 @@ fn env_int<T: std::str::FromStr>(name: &str, default: T) -> Result<T,String> {
         Err(e) => Err(format!("{name}: {e}")),
     }
 }
+fn dimension(name: &str) -> Option<usize> { DIMENSIONS.iter().position(|d| name == format!("minecraft:{d}")) }
 fn biome_name(debug: &str) -> String {
     let raw = debug.rsplit("::").next().unwrap_or(debug).trim_end_matches("()");
     let mut name = String::from("minecraft:");
@@ -34,114 +22,147 @@ fn biome_name(debug: &str) -> String {
     }
     name
 }
-fn pack<T: Clone + Eq + std::hash::Hash>(values: &[T], minimum: usize) -> (Vec<T>, Option<LongArray>) {
-    let mut palette = Vec::new();
-    let mut lookup = HashMap::new();
-    let indices: Vec<usize> = values.iter().map(|value| *lookup.entry(value).or_insert_with(|| {
-        let i = palette.len(); palette.push(value.clone()); i
-    })).collect();
-    if palette.len() == 1 { return (palette, None); }
-    let bits = ((usize::BITS - (palette.len()-1).leading_zeros()) as usize).max(minimum);
-    let per = 64 / bits;
-    let mut words = vec![0i64; values.len().div_ceil(per)];
-    for (i, index) in indices.into_iter().enumerate() { words[i/per] |= (index as i64) << ((i%per)*bits); }
-    (palette, Some(LongArray::new(words)))
-}
 fn png(image: DynamicImage) -> Result<Vec<u8>, String> {
     let mut out = Cursor::new(Vec::new());
     image.write_to(&mut out, ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
+fn is_air(name: &str) -> bool { matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "air" | "cave_air" | "void_air") }
+// Same roof-skipping rule as Dynmap's vertical Nether ray: do not
+// consider a block until the ray has first entered air below the ceiling.
+fn visible(dim:usize,gap:&mut bool,name:&str)->bool {
+    if dim!=1{return true;}
+    if !*gap && is_air(name){*gap=true;}
+    *gap
+}
+fn valid(x:i32,z:i32)->bool { x.unsigned_abs() <= 1_875_000 && z.unsigned_abs() <= 1_875_000 }
+fn player_chunk(v:f64)->Option<i32> { if v.is_finite() && v.abs() <= 30_000_000.0 {Some((v.floor() as i32).div_euclid(16))} else {None} }
+
+struct Work {
+    key: Key, min_y: i32, max_y: i32, column: usize, y: Option<i32>,
+    gap: bool, surface: bool, light: u8, layer: LayerData,
+    biome_list: Vec<minedmap::resource::Biome>, unknown: bool,
+}
+impl Work {
+    fn new(key:Key,min_y:i32,max_y:i32)->Self { Self {key,min_y,max_y,column:0,y:None,gap:false,surface:false,light:0,layer:LayerData::default(),biome_list:Vec::new(),unknown:false} }
+    fn finish_column(&mut self) {self.column+=1;self.y=None;self.gap=false;self.surface=false;self.light=0;}
+    fn render(self)->Result<(Vec<u8>,Vec<u8>),String> {
+        let lx=self.key.x.rem_euclid(32) as usize; let lz=self.key.z.rem_euclid(32) as usize;
+        let coords=ChunkCoords{x:ChunkX::new(lx),z:ChunkZ::new(lz)};
+        let mut region=ProcessedRegion::default(); region.biome_list=self.biome_list;
+        region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:self.layer.blocks,biomes:self.layer.biomes,depths:self.layer.depths}));
+        let light=render_chunk_lightmap(self.layer.block_light);
+        let map=render_map(&region,|_,_|None);
+        let map=image::imageops::crop_imm(&map,lx as u32*16,lz as u32*16,16,16).to_image();
+        Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?))
+    }
+    // One position per iteration, with bounded additional calls on new IDs and surfaces.
+    fn step(&mut self,chunk:&Chunk,budget:usize,blocks:&BlockTypes,biomes:&BiomeTypes,names:&mut HashMap<u16,(String,Option<BlockColor>)>) {
+        for _ in 0..budget {
+            if self.column>=256 {break;}
+            let x=(self.column%16) as i32;let z=(self.column/16) as i32;
+            let coords=LayerBlockCoords{x:BlockX::new(x as usize),z:BlockZ::new(z as usize)};
+            let y=match self.y{Some(y)=>y,None=>{let y=if self.key.dim==1{self.max_y}else{{let top=chunk.get_top_block_y(x,z);if top<=self.min_y{self.max_y}else{top.saturating_add(1).clamp(self.min_y,self.max_y)}}};self.y=Some(y);y}};
+            let pos=||BlockPos{x,y,z};
+            let id=chunk.get_block_state_id(pos());
+            let (name,color)=names.entry(id).or_insert_with(|| {let n=chunk.get_block_state(pos()).block_name;let c=blocks.get(&n).map(|b|b.block_color);(n,c)});
+            let color=*color;
+            if color.is_none(){self.unknown=true;}
+            // Ignore the Nether roof until the ray enters an interior air pocket.
+            if visible(self.key.dim,&mut self.gap,name.as_str()) {
+                if let Some(c)=color.filter(|c|c.is(BlockFlag::Opaque)) {
+                    if !self.surface {
+                        self.surface=true;
+                        self.layer.blocks[coords]=Some(c);
+                        let biome=biome_name(&format!("{:?}",chunk.get_biome(pos())));
+                        let b=*biomes.get(&biome).unwrap_or_else(||{self.unknown=true;biomes.get_fallback()});
+                        let i=if let Some(i)=self.biome_list.iter().position(|v|*v==b){i}else{self.biome_list.push(b);self.biome_list.len()-1};
+                        self.layer.biomes[coords]=NonZeroU16::new((i+1) as u16);
+                        self.layer.block_light[coords]=self.light;
+                    }
+                    if !c.is(BlockFlag::Water) {self.layer.depths[coords]=Some(BlockHeight(y));self.finish_column();continue;}
+                } else if !self.surface {self.light=chunk.get_block_light(pos()).min(15);}
+            }
+            if y<=self.min_y {self.finish_column();} else {self.y=Some(y-1);}
+        }
+    }
+}
+
+pub struct Capture {
+    pub budget:usize, radius:i32, refresh:u64, nether_y:i32, root:PathBuf, world:Option<String>,
+    pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],
+    work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
+    blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32),
+}
 impl Capture {
-    pub fn from_env() -> Result<Self,String> {
-        let x = env_int("MINEDMAP_CHUNK_X", 0i32)?;
-        let z = env_int("MINEDMAP_CHUNK_Z", 0i32)?;
-        let budget = env_int("MINEDMAP_SCAN_BUDGET", 64usize)?;
-        if !(1..=128).contains(&budget) { return Err("MINEDMAP_SCAN_BUDGET must be 1..128".into()); }
-        if x.unsigned_abs() > 1_875_000 || z.unsigned_abs() > 1_875_000 { return Err("Chunk coordinates outside vanilla world bounds".into()); }
-        Ok(Self { x, z, budget, progress: 0, status: "waiting_for_loaded_chunk", preview: None,
-            states: vec![0; CELLS], light: vec![0; CELLS/2], biomes: vec![String::new(); SECTIONS*64], names: HashMap::new(), retry: 0 })
+    pub fn from_env(root:&Path)->Result<Self,String> {
+        let budget=env_int("MINEDMAP_SCAN_BUDGET",64usize)?;
+        let radius=env_int("MINEDMAP_RADIUS",2i32)?;
+        let refresh=env_int("MINEDMAP_REFRESH_TICKS",1200u64)?;
+        let nether_y=env_int("MINEDMAP_NETHER_CEILING",127i32)?;
+        let fallback=(env_int("MINEDMAP_CHUNK_X",0i32)?,env_int("MINEDMAP_CHUNK_Z",0i32)?);
+        if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
+        let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
+        Ok(Self{budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback})
     }
-    pub fn total(&self) -> usize { CELLS }
-    fn reset(&mut self) {
-        self.progress = 0;
-        self.names.clear(); self.light.fill(0); self.biomes.fill(String::new());
+    pub fn status_json(&self)->serde_json::Value {
+        let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
+        let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget})
     }
-    pub fn step(&mut self, server: Server) {
-        if self.preview.is_some() || self.status == "render_error" || self.status == "unsupported_height" { return; }
-        if self.retry > 0 { self.retry -= 1; return; }
-        let Some(world) = server.get_all_worlds().into_iter().find(|w| w.get_dimension() == "minecraft:overworld") else {
-            self.retry = 19; self.status = "waiting_for_overworld"; return;
-        };
-        if world.get_min_y() != MIN_Y { self.status = "unsupported_height"; return; }
-        let Some(chunk) = world.get_chunk(self.x, self.z) else {
-            self.reset(); self.retry = 19; self.status = "waiting_for_loaded_chunk"; return;
-        };
-        self.status = "sampling";
-        let end = (self.progress + self.budget).min(CELLS);
-        for i in self.progress..end {
-            let y = MIN_Y + (i / 256) as i32;
-            let z = ((i / 16) % 16) as i32;
-            let x = (i % 16) as i32;
-            let id = chunk.get_block_state_id(BlockPos { x, y, z });
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.names.entry(id) {
-                slot.insert(chunk.get_block_state(BlockPos { x, y, z }).block_name);
-            }
-            self.states[i] = id;
-            let l = chunk.get_block_light(BlockPos { x, y, z }).min(15);
-            if i%2 == 0 { self.light[i/2] = l as i8; }
-            else { self.light[i/2] = ((self.light[i/2] as u8) | (l << 4)) as i8; }
-            if x%4 == 0 && z%4 == 0 && y.rem_euclid(4) == 0 {
-                let index = (i/4096)*64 + ((y-MIN_Y).rem_euclid(16)/4) as usize*16 + (z/4) as usize*4 + (x/4) as usize;
-                self.biomes[index] = biome_name(&format!("{:?}", chunk.get_biome(BlockPos { x, y, z })));
-            }
+    fn refresh_queue(&mut self,server:&Server) {
+        let mut targets=Vec::new(); let mut seen=HashSet::new();
+        let Some(world_id)=self.world.as_deref() else{return;};
+        for p in server.get_all_players().into_iter().take(16) {
+            let w=p.get_world();if w.get_id()!=world_id {continue;}
+            let Some(dim)=dimension(&w.get_dimension()) else{continue;};
+            let (x,_,z)=p.get_position();let (Some(x),Some(z))=(player_chunk(x),player_chunk(z)) else{continue;};
+            self.centers[dim]=Some((x,z));
+            for dz in -self.radius..=self.radius {for dx in -self.radius..=self.radius {
+                let k=Key{dim,x:x+dx,z:z+dz}; if valid(k.x,k.z)&&seen.insert(k){targets.push((dx.abs().max(dz.abs()),k));}
+            }}
         }
-        self.progress = end;
-        if end == CELLS {
-            match self.render() {
-                Ok(preview) => {
-                    tracing::info!("MinedMap: rendered real overworld chunk ({}, {}) unknown={}",self.x,self.z,preview.unknown);
-                    self.preview = Some(preview); self.status = "ready";
-                }
-                Err(err) => { tracing::warn!("MinedMap snapshot render: {err}"); self.status = "render_error"; }
-            }
-        }
+        // Retain a configured seed only when no player is present. Never load it.
+        if targets.is_empty(){let k=Key{dim:0,x:self.fallback.0,z:self.fallback.1};targets.push((0,k));}
+        let Some(cache)=&self.cache else{return;};
+        targets.sort_by_key(|(distance,k)|(cache.has(*k),*distance,*k));
+        self.queue=targets.into_iter().map(|(_,k)|k).filter(|k|self.work.as_ref().is_none_or(|w|w.key!=*k)&&self.attempted.get(k).is_none_or(|t| self.tick.saturating_sub(*t)>=if cache.has(*k){self.refresh}else{100})).collect();
+        // Keep retry metadata bounded to active neighbourhoods and recent captures.
+        self.attempted.retain(|_,t|self.tick.saturating_sub(*t)<self.refresh.max(100)*2);
     }
-    fn render(&self) -> Result<Preview,String> {
-        let mut sections = Vec::with_capacity(SECTIONS);
-        for i in 0..SECTIONS {
-            let (ids, data) = pack(&self.states[i*4096..(i+1)*4096], 4);
-            let palette = ids.into_iter().map(|id| self.names.get(&id).cloned().map(de::BlockStatePaletteEntry::String).ok_or_else(|| format!("Unknown captured ID {id}"))).collect::<Result<Vec<_>,_>>()?;
-            let (biome_palette, biome_data) = pack(&self.biomes[i*64..(i+1)*64], 1);
-            if biome_palette.iter().any(|b| b.is_empty()) { return Err("Incomplete biome capture".into()); }
-            sections.push(de::SectionV1_18 { y: MIN_Y/16+i as i32, section: de::SectionV1_18Variant::V1_18 {
-                block_states: de::BlockStatesV1_18 { palette, data },
-                biomes: de::BiomesV1_18 { palette: biome_palette, data: biome_data },
-                block_light: Some(ByteArray::new(self.light[i*2048..(i+1)*2048].to_vec())),
-            }});
+    pub fn step(&mut self,server:Server) {
+        self.tick=self.tick.saturating_add(1);
+        if self.cache.is_none(){
+            if self.tick!=1 && self.tick%100!=0{return;}
+            let worlds=server.get_all_worlds();
+            if self.world.is_none(){self.world=worlds.iter().find(|w|w.get_dimension()=="minecraft:overworld").map(|w|w.get_id());}
+            let Some(id)=self.world.as_deref() else {self.status="waiting_for_world";return;};
+            if !worlds.iter().any(|w|w.get_id()==id){self.status="waiting_for_world";return;}
+            match Cache::open(&self.root,id,self.nether_y){Ok(c)=>{self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
-        let data = de::Chunk { data_version: Some(5023), chunk: de::ChunkVariant::V1_18 { sections, block_entities: vec![] } };
-        let blocks = BlockTypes::default(); let biomes = BiomeTypes::default();
-        let mut builder = RegionBuilder::new(&blocks, &biomes);
-        let lx = self.x.rem_euclid(32) as usize; let lz = self.z.rem_euclid(32) as usize;
-        builder.insert_chunk(ChunkCoords { x: ChunkX::new(lx), z: ChunkZ::new(lz) }, &data).map_err(|e| e.to_string())?;
-        let out = builder.finish();
-        let map = render_map(&out.processed, |_,_| None);
-        let (px,pz) = (lx as u32*16,lz as u32*16);
-        Ok(Preview {
-            map: png(DynamicImage::ImageRgba8(image::imageops::crop_imm(&map,px,pz,16,16).to_image()))?,
-            light: png(DynamicImage::ImageLumaA8(image::imageops::crop_imm(&out.lightmap,px,pz,16,16).to_image()))?,
-            unknown: out.has_unknown,
-        })
+        if self.tick%20==1 || self.queue.is_empty() && self.work.is_none() && self.tick%20==0 {self.refresh_queue(&server);}
+        if self.work.is_none(){
+            let key=loop {
+                let Some(k)=self.queue.pop_front() else{self.status="waiting_for_loaded_chunks";return;};
+                let cached=self.cache.as_ref().is_some_and(|c|c.has(k));
+                if self.attempted.get(&k).is_none_or(|t|self.tick.saturating_sub(*t)>=if cached{self.refresh}else{100}){break k;}
+            };
+            self.attempted.insert(key,self.tick);
+            let min_y=if key.dim==0{-64}else{0};let max_y=match key.dim{0=>319,1=>self.nether_y,_=>255};
+            self.work=Some(Work::new(key,min_y,max_y));
+        }
+        let Some(mut work)=self.work.take() else{return;};let key=work.key;
+        let Some(world)=server.get_all_worlds().into_iter().find(|w|self.world.as_deref()==Some(w.get_id().as_str())&&dimension(&w.get_dimension())==Some(key.dim)) else {self.status="waiting_for_dimension";return;};
+        if world.get_min_y()!=work.min_y {self.status="unsupported_height";return;}
+        let Some(chunk)=world.get_chunk(key.x,key.z) else {self.status="waiting_for_loaded_chunks";return;};
+        self.status="sampling";
+        work.step(&chunk,self.budget,&self.blocks,&self.biomes,&mut self.names);
+        if work.column<256{self.work=Some(work);return;}
+        let unknown=work.unknown;
+        match work.render().and_then(|(map,light)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light)){
+            Ok(())=>{self.status="ready";self.attempted.insert(key,self.tick);tracing::debug!("MinedMap: rendered {} ({},{}) unknown={}",DIMENSIONS[key.dim],key.x,key.z,unknown);},
+            Err(e)=>{self.status="render_error";tracing::warn!("MinedMap tile: {e}");}
+        }
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test] fn biome_names() { assert_eq!(biome_name("Biome::DarkForest"),"minecraft:dark_forest"); assert_eq!(biome_name("Plains"),"minecraft:plains"); }
-    #[test] fn aligned_pack() {
-        let v: Vec<u16>=(0..4096).map(|i|(i%19) as u16).collect();
-        let (p,d)=pack(&v,4);let d=d.unwrap();
-        for (i,value) in v.iter().enumerate() { assert_eq!(p[((d[i/12] as u64 >> ((i%12)*5))&31) as usize],*value); }
-    }
-}
+#[cfg(test)] mod tests {use super::*;#[test]fn negative_coordinates(){assert_eq!(player_chunk(-0.1),Some(-1));assert_eq!(player_chunk(-16.1),Some(-2));assert_eq!(player_chunk(16.0),Some(1));}#[test]fn air_names(){assert!(is_air("minecraft:cave_air"));assert!(!is_air("minecraft:bedrock"));}#[test]fn nether_roof(){let mut gap=false;for n in ["minecraft:bedrock","minecraft:netherrack","minecraft:lava"]{assert!(!visible(1,&mut gap,n));}assert!(visible(1,&mut gap,"minecraft:cave_air"));assert!(visible(1,&mut gap,"minecraft:netherrack"));assert!(visible(1,&mut gap,"minecraft:lava"));assert!(visible(0,&mut false,"minecraft:stone"));}#[test]fn dimension_ids(){assert_eq!(dimension("minecraft:the_nether"),Some(1));assert_eq!(dimension("minecraft:the_end"),Some(2));}}

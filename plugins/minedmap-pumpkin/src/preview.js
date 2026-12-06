@@ -1,15 +1,25 @@
 'use strict';
-const map=L.map('map',{crs:L.CRS.Simple,minZoom:-3,maxZoom:8,attributionControl:false});
-const bounds=[[0,0],[16,16]];map.fitBounds(bounds);
-let overlay=null, light=null, ready=false;
-const status=document.getElementById('status'),button=document.getElementById('light');
-button.onclick=()=>{if(light){if(map.hasLayer(light))map.removeLayer(light);else light.addTo(map);}};
-async function update(){
- try{
-  const res=await fetch('/status.json',{cache:'no-store'});if(!res.ok)throw Error(res.status);
-  const s=await res.json();status.textContent=`Chunk (${s.chunk_x}, ${s.chunk_z}) — ${s.status}: ${s.sampled}/${s.total} blocks${s.unknown?' — unknown block/biome detected':''}`;
-  if(s.status==='ready'&&!ready){overlay=L.imageOverlay('/map.png',bounds).addTo(map);light=L.imageOverlay('/light.png',bounds,{opacity:0.75});button.disabled=false;ready=true;}
- }catch(e){status.textContent=`HTTP status unavailable: ${e}`;}
- setTimeout(update,2000);
-}
-update();
+const map=L.map('map',{crs:L.CRS.Simple,minZoom:0,maxZoom:7,zoomSnap:1,attributionControl:false}).setView([0,0],2);
+const views=new Map(),layers=new Map();let dim='overworld',generation=0,latest=null,initial=true,busy=false;
+const status=document.getElementById('status'),light=document.getElementById('light');
+function clear(){for(const item of layers.values()){map.removeLayer(item.base);if(item.light)map.removeLayer(item.light);}layers.clear();}
+function center(){const d=latest?.dimensions?.find(d=>d.id===dim);if(d?.center){map.setView([-d.center[1]*16-8,d.center[0]*16+8],2);return true;}return false;}
+function select(next){if(dim===next)return;views.set(dim,[map.getCenter(),map.getZoom()]);dim=next;generation++;clear();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],2);initial=!old&&!latest?.dimensions?.find(d=>d.id===dim)?.center;}
+document.querySelectorAll('[data-dim]').forEach(b=>b.onclick=()=>select(b.dataset.dim));document.getElementById('center').onclick=()=>center();
+light.onchange=()=>{generation++;clear();};
+map.on('mousemove',e=>{document.getElementById('coords').textContent=`X: ${Math.floor(e.latlng.lng)} Z: ${Math.floor(-e.latlng.lat)}`;});
+async function json(path){const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw Error(r.status);return r.json();}
+function overlay(x,z,revision,layer){const b=[[-(z+1)*16,x*16],[-z*16,(x+1)*16]];return L.imageOverlay(`/tile/${dim}/${x}/${z}/${layer}.png?r=${revision}`,b,{opacity:layer==='light'?0.75:1,interactive:false});}
+async function update(){if(busy)return;busy=true;try{
+ latest=await json('/status.json');document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;}
+ if(initial&&center())initial=false;
+ const a=latest.active;status.textContent=latest.status+(a?` — ${a.dimension} (${a.x}, ${a.z}): ${a.columns}/256 columns`:'')+` · queue ${latest.queue}`;
+ const token=generation,current=dim,b=map.getBounds();let x0=Math.floor(b.getWest()/16),x1=Math.floor(b.getEast()/16),z0=Math.floor(-b.getNorth()/16),z1=Math.floor(-b.getSouth()/16);
+ // Bound viewport requests; show a useful message when a very wide view needs zooming.
+ if(x1-x0>256||z1-z0>256){status.textContent+=' · Zoom in to load tiles';return;}
+ const data=await json(`/index/${current}/${x0}/${z0}/${x1}/${z1}.json`);if(token!==generation||current!==dim)return;
+ const wanted=new Set();let created=0;for(const [x,z,r] of data.tiles){const k=`${x},${z}`;wanted.add(k);const old=layers.get(k);if(old&&old.revision===r)continue;if(created>=32)continue;created++;if(old){map.removeLayer(old.base);if(old.light)map.removeLayer(old.light);}const base=overlay(x,z,r,'map'),l=light.checked?overlay(x,z,r,'light'):null;const item={base,light:l,revision:r};layers.set(k,item);const failed=()=>{if(layers.get(k)===item){map.removeLayer(base);if(l)map.removeLayer(l);layers.delete(k);}};base.on('error',failed);if(l)l.on('error',failed);base.addTo(map);if(l)l.addTo(map);}
+ for(const [k,item] of layers){if(!wanted.has(k)){map.removeLayer(item.base);if(item.light)map.removeLayer(item.light);layers.delete(k);}}
+ if(data.limited)status.textContent+=' · Zoom in to display more tiles';
+ }catch(e){status.textContent=`HTTP status unavailable: ${e}`;}finally{busy=false;}}
+update();setInterval(update,2000);
