@@ -82,6 +82,7 @@ impl Cache{
     }
     pub fn zoom_index(&mut self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->serde_json::Value{let mut p=std::mem::take(&mut self.pyramid);let v=p.index(self,dim,level,x0,z0,x1,z1);self.pyramid=p;v}
     pub fn zoom_image(&mut self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{{let mut p=std::mem::take(&mut self.pyramid);let v=p.image(self,dim,level,x,z,light);self.pyramid=p;v}}
+    pub fn zoom_diagnostics(&self)->serde_json::Value{self.pyramid.diagnostics()}
     pub fn zoom_step(&mut self){let mut p=std::mem::take(&mut self.pyramid);p.step(self);self.pyramid=p;}
     fn path(&self,k:RegionKey)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.mmr",k.x,k.z))}
     fn legacy_path(&self,k:Key)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("{}_{}.tile",k.x,k.z))}
