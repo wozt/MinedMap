@@ -225,23 +225,6 @@ impl<'a> SingleRegionProcessor<'a> {
 		})
 	}
 
-	/// Renders a lightmap subtile from chunk block light data
-	fn render_chunk_lightmap(
-		block_light: Box<world::layer::BlockLightArray>,
-	) -> image::GrayAlphaImage {
-		/// Width/height of generated chunk lightmap
-		const N: u32 = BLOCKS_PER_CHUNK as u32;
-
-		image::GrayAlphaImage::from_fn(N, N, |x, z| {
-			let v: f32 = block_light[LayerBlockCoords {
-				x: BlockX::new(x),
-				z: BlockZ::new(z),
-			}]
-			.into();
-			image::LumaA([0, (192.0 * (1.0 - v / 15.0)) as u8])
-		})
-	}
-
 	/// Saves processed region data
 	///
 	/// The timestamp is the time of the last modification of the input region data.
@@ -328,7 +311,7 @@ impl<'a> SingleRegionProcessor<'a> {
 			}
 
 			if self.lightmap_needed {
-				let chunk_lightmap = Self::render_chunk_lightmap(block_light);
+				let chunk_lightmap = render_chunk_lightmap(block_light);
 				overlay_chunk(&mut data.lightmap, &chunk_lightmap, chunk_coords);
 			}
 		}

@@ -1,21 +1,12 @@
-#![doc = env!("CARGO_PKG_DESCRIPTION")]
-#![warn(missing_docs)]
-#![warn(clippy::missing_docs_in_private_items)]
+//! Native MinedMap command-line executable.
 
-#[cfg(feature = "jemalloc-auto")]
-extern crate minedmap_default_alloc;
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> anyhow::Result<()> {
+    minedmap::cli()
+}
 
-mod core;
-mod io;
-mod util;
-mod world;
-
-use minedmap_nbt as nbt;
-use minedmap_resource as resource;
-use minedmap_types as types;
-
-use anyhow::Result;
-
-fn main() -> Result<()> {
-	core::cli()
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    // The native CLI is not a WASI plugin. Build the library or render_probe instead.
+    panic!("Use the MinedMap library on WASI targets, not the native CLI");
 }

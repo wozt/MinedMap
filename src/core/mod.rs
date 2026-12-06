@@ -3,7 +3,7 @@
 mod common;
 mod entity_collector;
 mod metadata_writer;
-mod region_group;
+use crate::region_group;
 mod region_processor;
 mod pump_adapter;
 mod tile_collector;

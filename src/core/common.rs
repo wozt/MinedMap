@@ -9,15 +9,14 @@ use std::{
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use regex::{Regex, RegexSet};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
 	core::region_processor,
 	io::fs::FileMetaVersion,
-	resource::Biome,
-	types::*,
-	world::{block_entity::BlockEntity, layer},
 };
+
+pub use crate::render::{ProcessedChunk, ProcessedRegion, ProcessedEntities, overlay_chunk, render_chunk_lightmap};
 
 // Increase to force regeneration of all output files
 
@@ -83,35 +82,6 @@ impl TileCoordMap {
 
 		xs.contains(&coords.x)
 	}
-}
-
-/// Data structure for storing chunk data between processing and rendering steps
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ProcessedChunk {
-	/// Block type data
-	pub blocks: Box<layer::BlockArray>,
-	/// Biome data
-	pub biomes: Box<layer::BiomeArray>,
-	/// Block height/depth data
-	pub depths: Box<layer::DepthArray>,
-}
-
-/// Data structure for storing region data between processing and rendering steps
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct ProcessedRegion {
-	/// List of biomes used in the region
-	///
-	/// Indexed by [ProcessedChunk] biome data
-	pub biome_list: Vec<Biome>,
-	/// Processed chunk data
-	pub chunks: ChunkArray<Option<Box<ProcessedChunk>>>,
-}
-
-/// Data structure for storing entity data between processing and collection steps
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct ProcessedEntities {
-	/// List of block entities
-	pub block_entities: Vec<BlockEntity>,
 }
 
 /// Derives a filename from region coordinates and a file extension
@@ -312,16 +282,3 @@ pub enum ImageFormat {
 	Webp,
 }
 
-/// Copies a chunk image into a region tile
-pub fn overlay_chunk<I, J>(image: &mut I, chunk: &J, coords: ChunkCoords)
-where
-	I: image::GenericImage,
-	J: image::GenericImageView<Pixel = I::Pixel>,
-{
-	image::imageops::overlay(
-		image,
-		chunk,
-		coords.x.0 as i64 * BLOCKS_PER_CHUNK as i64,
-		coords.z.0 as i64 * BLOCKS_PER_CHUNK as i64,
-	);
-}
