@@ -2,7 +2,7 @@
 use std::sync::{Arc,Mutex};
 use pumpkin_plugin_api::{Context,Server,command::{Command,CommandNode,CommandSender,CommandError,ConsumedArgs},command_wit::{Arg,ArgumentType,StringType},commands::CommandHandler,permission::{Permission,PermissionDefault,PermissionLevel},text::TextComponent};
 use crate::{State,offline::Radius};
-const PERM:&str="minedmap:admin";
+const PERM:&str="minedmap-pumpkin:admin";
 const HELP:&str="/minedmap fullrender [overworld|nether|end], radiusrender <blocks>, clearworld <dimension|all>, pause, resume, cancel, status, help. Offline render reads only staged .pump snapshots.";
 #[derive(Clone,Copy)]enum Action{Full(Option<usize>),Radius,Clear(Option<usize>),Pause,Resume,Cancel,Status,Help}
 struct Admin{state:Arc<Mutex<Option<State>>>,action:Action}
