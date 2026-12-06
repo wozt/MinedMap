@@ -1,4 +1,7 @@
 //! Read-only PUMP v1 region container. PCHK interpretation is a separate layer.
+/// Native PCHK terrain payload decoder.
+#[path = "pump_chunk.rs"]
+pub mod chunk;
 use std::io::{Read, Seek, SeekFrom};
 use anyhow::{bail, Context, Result};
 
@@ -13,12 +16,15 @@ struct Entry { index: usize, start: u64, len: usize }
 /// Coordinates are local to the region; payload is decompressed but not interpreted.
 pub struct PumpRegion<R> {
     reader: R,
+    /// Region X coordinate.
     pub x: i32,
+    /// Region Z coordinate.
     pub z: i32,
     entries: Vec<Entry>,
 }
 
 impl<R: Read + Seek> PumpRegion<R> {
+    /// Open and validate a region reader.
     pub fn new(mut reader: R) -> Result<Self> {
         let size = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
@@ -47,8 +53,10 @@ impl<R: Read + Seek> PumpRegion<R> {
         Ok(Self { reader, x, z, entries })
     }
 
+    /// Number of populated chunk records.
     pub fn chunk_count(&self) -> usize { self.entries.len() }
 
+    /// Visit each verified, decompressed chunk payload.
     pub fn foreach_raw_chunk(mut self, mut f: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
         for entry in self.entries {
             self.reader.seek(SeekFrom::Start(entry.start))?;
