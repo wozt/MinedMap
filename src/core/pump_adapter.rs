@@ -1,7 +1,8 @@
 //! Adapt native PCHK chunks to the renderer's existing modern chunk structures.
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
+use rustc_hash::FxHashMap;
 use anyhow::{Context, Result, ensure};
-use minedmap_nbt::region::pump::chunk::PumpChunk;
+use minedmap_nbt::region::pump::chunk::{PumpChunk, PumpPalette};
 use crate::world::de;
 
 /// Registry used to resolve Pumpkin's version-specific numeric IDs.
@@ -41,18 +42,18 @@ impl PumpRegistry {
 
     /// Adapt the native chunk in memory. MinedMap colors use block names, not properties.
     pub(super) fn decode(&self, bytes: &[u8], x: i32, z: i32) -> Result<de::Chunk> {
-        let native = PumpChunk::decode(bytes, x, z)?;
+        let native = PumpChunk::decode_compact(bytes, x, z)?;
         ensure!(native.data_version == 5023, "Unsupported Pump data version {}", native.data_version);
         ensure!(native.min_y % 16 == 0, "Unaligned Pump min_y");
         let mut sections = Vec::with_capacity(native.sections.len());
         for (i, section) in native.sections.into_iter().enumerate() {
             let y = native.min_y.div_euclid(16).checked_add(i as i32).context("Section Y overflow")?;
-            let (ids, data) = pack(&section.blocks, 4)?;
+            let (ids, data) = pack_native(section.blocks, 4)?;
             let palette = ids.into_iter().map(|id| {
                 let name = self.states[id as usize].as_ref().with_context(|| format!("Unknown Pump state {id}"))?;
                 Ok(de::BlockStatePaletteEntry::String(name.clone()))
             }).collect::<Result<Vec<_>>>()?;
-            let (ids, biome_data) = pack(&section.biomes, 1)?;
+            let (ids, biome_data) = pack_native(section.biomes, 1)?;
             let biome_palette = ids.into_iter().map(|id| {
                 self.biomes[id as usize].clone().with_context(|| format!("Unknown Pump biome {id}"))
             }).collect::<Result<Vec<_>>>()?;
@@ -75,23 +76,61 @@ impl PumpRegistry {
     }
 }
 
-/// Build a compact palette and Java-style aligned packed words in the same YZX order.
+/// Convert already compact native palettes without expanding block IDs.
+fn pack_native<T: Copy + Eq + std::hash::Hash>(source: PumpPalette<T>, min_bits: usize) -> Result<(Vec<T>, Option<fastnbt::LongArray>)> {
+    match source {
+        PumpPalette::Single(id) => Ok((vec![id], None)),
+        PumpPalette::Indexed { palette, indices } => {
+            let data = pack_indices(indices.iter().copied().map(u16::from), indices.len(), palette.len(), min_bits)?;
+            Ok((palette, data))
+        }
+        PumpPalette::Dense(values) => pack(&values, min_bits),
+    }
+}
+
+/// Build a palette only for genuinely dense data; avoid hashing runs of equal IDs.
 fn pack<T: Copy + Eq + std::hash::Hash>(values: &[T], min_bits: usize) -> Result<(Vec<T>, Option<fastnbt::LongArray>)> {
-    ensure!(!values.is_empty(), "Empty section array");
-    let mut palette = Vec::new();
-    let mut lookup = HashMap::new();
-    let indices: Vec<usize> = values.iter().map(|&v| *lookup.entry(v).or_insert_with(|| {
-        let index = palette.len(); palette.push(v); index
-    })).collect();
-    if palette.len() == 1 { return Ok((palette, None)); }
-    let bits = ((usize::BITS - (palette.len()-1).leading_zeros()) as usize).max(min_bits);
+    let (&first, rest) = values.split_first().context("Empty section array")?;
+    ensure!(values.len() <= 4096, "Oversize section array");
+    if rest.iter().all(|&v| v == first) { return Ok((vec![first], None)); }
+    let mut palette = vec![first];
+    let mut lookup = FxHashMap::default();
+    lookup.insert(first, 0u16);
+    let mut previous = first;
+    let mut index = 0u16;
+    let mut indices = Vec::with_capacity(values.len());
+    for &value in values {
+        if value != previous {
+            index = *lookup.entry(value).or_insert_with(|| {
+                let index = palette.len() as u16;
+                palette.push(value);
+                index
+            });
+            previous = value;
+        }
+        indices.push(index);
+    }
+    let data = pack_indices(indices, values.len(), palette.len(), min_bits)?;
+    Ok((palette, data))
+}
+
+/// Pack validated indices into aligned Java-style words, without a second word allocation.
+fn pack_indices(indices: impl IntoIterator<Item = u16>, count: usize, palette_len: usize, min_bits: usize) -> Result<Option<fastnbt::LongArray>> {
+    ensure!(palette_len > 0, "Empty palette");
+    if palette_len == 1 { return Ok(None); }
+    let bits = ((usize::BITS - (palette_len - 1).leading_zeros()) as usize).max(min_bits);
     ensure!(bits <= 12, "Oversize palette");
     let per_word = 64 / bits;
-    let mut words = vec![0u64; values.len().div_ceil(per_word)];
-    for (i, index) in indices.into_iter().enumerate() {
-        words[i / per_word] |= (index as u64) << ((i % per_word) * bits);
+    let mut words = vec![0i64; count.div_ceil(per_word)];
+    // Increment bit position instead of dividing for each block.
+    let mut word = 0usize;
+    let mut shift = 0usize;
+    for index in indices {
+        words[word] |= i64::from(index) << shift;
+        shift += bits;
+        if shift + bits > 64 { word += 1; shift = 0; }
     }
-    Ok((palette, Some(fastnbt::LongArray::new(words.into_iter().map(|v| v as i64).collect()))))
+    Ok(Some(fastnbt::LongArray::new(words)))
 }
 
 #[cfg(test)]
@@ -110,6 +149,34 @@ mod tests {
         assert_eq!(d.len(), 342);
         for (i, v) in values.iter().enumerate() {
             assert_eq!(p[((d[i / 12] as u64 >> ((i % 12) * 5)) & 31) as usize], *v);
+        }
+    }
+    #[test]
+    fn direct_indexed_palette_roundtrip() {
+        let palette: Vec<u16> = (0..19).rev().map(|i| 100 + i).collect();
+        let indices: Vec<u8> = (0..4096).map(|i| (i % 19) as u8).collect();
+        let expected: Vec<u16> = indices.iter().map(|&i| palette[i as usize]).collect();
+        let (p, d) = pack_native(PumpPalette::Indexed { palette, indices }, 4).unwrap();
+        let d = d.unwrap();
+        assert_eq!(d.len(), 342);
+        for (i, &v) in expected.iter().enumerate() {
+            assert_eq!(p[((d[i / 12] as u64 >> ((i % 12) * 5)) & 31) as usize], v);
+        }
+    }
+    #[test]
+    fn packed_widths_roundtrip() {
+        for n in [2usize, 3, 16, 17, 33, 65, 129, 257, 513, 1025, 2049, 4096] {
+            let input: Vec<u16> = (0..4096).map(|i| (i % n) as u16).collect();
+            let (p, d) = pack(&input, 4).unwrap();
+            let d = d.unwrap();
+            let bits = ((usize::BITS - (n-1).leading_zeros()) as usize).max(4);
+            let per = 64 / bits;
+            let mask = (1u64 << bits) - 1;
+            assert_eq!(d.len(), input.len().div_ceil(per));
+            for (i, &v) in input.iter().enumerate() {
+                let index = ((d[i / per] as u64 >> ((i % per) * bits)) & mask) as usize;
+                assert_eq!(p[index], v);
+            }
         }
     }
     #[test]
