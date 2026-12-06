@@ -1,0 +1,88 @@
+name: Pumpkin WASM release
+on:
+  push:
+    branches: [feature/pump-support]
+  workflow_dispatch:
+  schedule:
+    - cron: '15 6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: minedmap-pumpkin-wasm-release
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'wozt/MinedMap'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'feature/pump-support' || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/minedmap-pumpkin -> target
+          key: pumpkin-wasip2-v1
+      - name: Build locked WASM
+        run: |
+          bash plugins/minedmap-pumpkin/build.sh
+          test -s dist/minedmap-pumpkin.wasm
+          git diff --exit-code -- plugins/minedmap-pumpkin/Cargo.lock
+      - name: Fetch and verify latest tested Pumpkin release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo wozt/Pumpkin-chunk-api --json tagName --jq .tagName)
+          [[ "$tag" =~ ^saved-world-[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/pumpkin"
+          gh release download "$tag" --repo wozt/Pumpkin-chunk-api --pattern pumpkin-X64-Linux --pattern checksums.sha256 --dir "$RUNNER_TEMP/pumpkin"
+          (cd "$RUNNER_TEMP/pumpkin"; sha256sum --ignore-missing --strict -c checksums.sha256; chmod +x pumpkin-X64-Linux)
+          printf '%s\n' "$tag" > dist/pumpkin-release.txt
+      - name: Real server and HTTP smoke test
+        run: python3 tools/ci_pumpkin_wasm_smoke.py "$RUNNER_TEMP/pumpkin/pumpkin-X64-Linux" dist/minedmap-pumpkin.wasm
+      - name: Record source and checksum
+        run: |
+          git rev-parse HEAD > dist/minedmap-source.txt
+          (cd dist; sha256sum minedmap-pumpkin.wasm > checksums.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minedmap-pumpkin-wasm
+          path: |
+            dist/minedmap-pumpkin.wasm
+            dist/checksums.sha256
+            dist/pumpkin-release.txt
+            dist/minedmap-source.txt
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.repository == 'wozt/MinedMap' && (github.event_name == 'schedule' || github.ref == 'refs/heads/feature/pump-support')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: minedmap-pumpkin-wasm
+          path: dist
+      - name: Publish tested component
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source=$(cat dist/minedmap-source.txt)
+          server=$(cat dist/pumpkin-release.txt)
+          [[ "$source" =~ ^[0-9a-f]{40}$ && "$server" =~ ^saved-world-[0-9a-f]{40}$ ]]
+          (cd dist; sha256sum --strict -c checksums.sha256)
+          head=$(gh api "repos/$GITHUB_REPOSITORY/branches/feature/pump-support" --jq .commit.sha)
+          [[ "$head" == "$source" ]] || { echo 'Branch advanced; refusing stale publication'; exit 1; }
+          tag="pumpkin-wasm-${source}-${server#saved-world-}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; no overwrite'; exit 0
+          fi
+          printf 'MinedMap source: %s\nTested Pumpkin release: %s\nWASM component: wasm32-wasip2. Empty-world startup and HTTP smoke test passed.\n' "$source" "$server" > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$source" --title "MinedMap Pumpkin ${source:0:12}" --notes-file notes.md --latest dist/minedmap-pumpkin.wasm dist/checksums.sha256 dist/pumpkin-release.txt dist/minedmap-source.txt
