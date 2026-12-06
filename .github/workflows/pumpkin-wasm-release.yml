@@ -30,7 +30,10 @@ jobs:
       - name: Install atlas generator dependency
         run: sudo apt-get update && sudo apt-get install -y python3-pil
       - name: Persistent cache regression
-        run: cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml reopen_zoom_without_players
+        run: |
+          cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml reopen_zoom_without_players
+          cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml webp_0031_tests
+          cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml partial_tile
       - name: Check browser JavaScript
         run: node --check plugins/minedmap-pumpkin/src/preview.js
       - name: Build locked WASM

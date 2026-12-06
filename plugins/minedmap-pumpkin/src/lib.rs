@@ -28,7 +28,7 @@ fn route(capture:&mut Capture,path:&str)->Response{
                 return Response::text("400 Bad Request","Invalid zoom viewport");
             }
             if let ["","zoom-tile",dim,level,x,z,kind]=parts.as_slice(){
-                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if matches!(*kind,"map.png"|"light.png"){if let Some(png)=capture.cache.as_mut().and_then(|c|c.zoom_image(k.dim,level,k.x,k.z,*kind=="light.png")){return Response::new("200 OK","image/png",png);}}}
+                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if matches!(*kind,"map.png"|"light.png"){if let Some(png)=capture.cache.as_mut().and_then(|c|c.zoom_image(k.dim,level,k.x,k.z,*kind=="light.png")){let mime=if png.starts_with(b"RIFF")&&png.get(8..12)==Some(b"WEBP".as_slice()){ "image/webp" }else{ "image/png" };return Response::new("200 OK",mime,png);}}}
                 return Response::text("404 Not Found","Zoom tile not ready");
             }
             if let ["","biome",dim,x,z]=parts.as_slice(){
