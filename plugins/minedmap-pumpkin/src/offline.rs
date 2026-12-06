@@ -25,7 +25,10 @@ pub fn inventory(world:&str)->Result<[usize;3],String>{
 struct Input{dim:usize,x:i32,z:i32,attempt:u8}
 impl Input{fn label(&self)->String{format!("{} region ({},{})",DIMENSIONS[self.dim],self.x,self.z)}}
 struct Current{input:Input,indices:VecDeque<usize>}
-pub struct Job{files:VecDeque<Input>,current:Option<Current>,world:String,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64,skip_cached:bool, skipped:u64, selected_dim:Option<usize>}
+struct RenderScratch{names:Vec<String>,surface_names:Vec<String>}
+impl Default for RenderScratch{fn default()->Self{Self{names:vec![String::new();256],surface_names:vec![String::new();256]}}}
+impl RenderScratch{fn reset(&mut self){for s in self.names.iter_mut().chain(self.surface_names.iter_mut()){s.clear();}}}
+pub struct Job{files:VecDeque<Input>,current:Option<Current>,world:String,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64,skip_cached:bool, skipped:u64, selected_dim:Option<usize>,scratch:RenderScratch}
 fn fail(e:impl std::fmt::Display)->String{e.to_string()}
 impl Job{
     pub fn new(world:&str,dim:Option<usize>,radius:Option<Radius>)->Result<Self,String>{
@@ -45,7 +48,7 @@ impl Job{
         }
         if files.is_empty(){return Err("No saved terrain regions match this render".into());}
         files.sort_by_key(|v|(v.dim,v.x,v.z));files.dedup_by_key(|v|(v.dim,v.x,v.z));let total=files.len();
-        Ok(Self{files:files.into(),current:None,world:world.to_owned(),radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0,skip_cached:false,skipped:0,selected_dim:dim})
+        Ok(Self{files:files.into(),current:None,world:world.to_owned(),radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0,skip_cached:false,skipped:0,selected_dim:dim,scratch:RenderScratch::default()})
     }
     pub fn skip_existing(&mut self){self.skip_cached=true;}
     pub fn prioritize(&mut self,centers:[Option<(i32,i32)>;3]){
@@ -94,7 +97,7 @@ impl Job{
             self.scanned+=1;
             let result=(||->Result<(),String>{
                 let data=fastnbt::from_bytes::<de::Chunk>(&raw).map_err(fail)?;
-                let (map,light,grid)=render(&data,key,blocks,biomes,nether_y,atlas)?;cache.save(key,&map,&light,&grid)
+                let (map,light)=render(&data,key,blocks,biomes,nether_y,atlas,&mut self.scratch)?;cache.save(key,&map,&light,&self.scratch.names)
             })();
             match result{Ok(())=>self.rendered+=1,Err(e)=>self.error(format!("{} chunk ({},{}): {e}",DIMENSIONS[key.dim],key.x,key.z))}
         }
@@ -104,37 +107,40 @@ impl Job{
 fn png(image:DynamicImage)->Result<Vec<u8>,String>{let mut out=Cursor::new(Vec::new());image.write_to(&mut out,ImageFormat::Png).map_err(fail)?;Ok(out.into_inner())}
 // Names for the cursor footer come from the original modern biome palette,
 // never by guessing a biome from its colour. Legacy chunks keep an empty name.
-fn biome_name(data:&de::Chunk,y:i32,x:usize,z:usize)->Option<String>{
-    let de::ChunkVariant::V1_18{sections,..}=&data.chunk else{return None;};let section=sections.iter().find(|s|s.y==y.div_euclid(16))?;let de::SectionV1_18Variant::V1_18{biomes,..}=&section.section else{return None;};
-    if biomes.palette.len()==1{return biomes.palette.first().cloned();}let n=biomes.palette.len();if !(2..=64).contains(&n){return None;}let bits=(usize::BITS-(n-1).leading_zeros()) as usize;let per=64/bits;let i=(y.rem_euclid(16) as usize/4)*16+(z/4)*4+x/4;let packed=biomes.data.as_ref()?;let word=*packed.get(i/per)? as u64;let index=(word>>((i%per)*bits))&((1u64<<bits)-1);biomes.palette.get(index as usize).cloned()
+fn biome_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)->Option<&str>{
+    let de::ChunkVariant::V1_18{sections,..}=&data.chunk else{return None;};let section=sections.get(section_index?)?;let de::SectionV1_18Variant::V1_18{biomes,..}=&section.section else{return None;};
+    if biomes.palette.len()==1{return biomes.palette.first().map(String::as_str);}let n=biomes.palette.len();if !(2..=64).contains(&n){return None;}let bits=(usize::BITS-(n-1).leading_zeros()) as usize;let per=64/bits;let i=(y.rem_euclid(16) as usize/4)*16+(z/4)*4+x/4;let packed=biomes.data.as_ref()?;let word=*packed.get(i/per)? as u64;let index=(word>>((i%per)*bits))&((1u64<<bits)-1);biomes.palette.get(index as usize).map(String::as_str)
 }
 // Exact modern palette entry at the selected surface; legacy data falls back to flat colours.
-fn block_name(data:&de::Chunk,y:i32,x:usize,z:usize)->Option<String>{
+fn block_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)->Option<&str>{
     let de::ChunkVariant::V1_18{sections,..}=&data.chunk else{return None;};
-    let section=sections.iter().find(|s|s.y==y.div_euclid(16))?;
+    let section=sections.get(section_index?)?;
     let de::SectionV1_18Variant::V1_18{block_states,..}=&section.section else{return None;};
     let n=block_states.palette.len();if !(1..=4096).contains(&n){return None;}
     let idx=if n==1{0}else{let bits=((usize::BITS-(n-1).leading_zeros()) as usize).max(4);let per=64/bits;let i=y.rem_euclid(16) as usize*256+z*16+x;let word=*block_states.data.as_ref()?.get(i/per)? as u64;((word>>((i%per)*bits))&((1u64<<bits)-1)) as usize};
-    Some(block_states.palette.get(idx)?.as_ref().to_owned())
+    Some(block_states.palette.get(idx)?.as_ref())
 }
-fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas)->Result<(Vec<u8>,Vec<u8>,Vec<String>),String>{
+fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(Vec<u8>,Vec<u8>),String>{
+    scratch.reset();
     let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
-    let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let mut names=vec![String::new();256];let mut surface_names=vec![String::new();256];let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
+    let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
     let air=[blocks.get("minecraft:air"),blocks.get("minecraft:cave_air"),blocks.get("minecraft:void_air")];
     for section in chunk.sections().rev(){
-        let sy=section.y.0;if key.dim==1&&sy>nether_y.div_euclid(16){continue;}if key.dim==1&&previous_y.is_some_and(|p|p>sy+1){gap.fill(true);}previous_y=Some(sy);
+        let sy=section.y.0;let section_index=match &data.chunk{de::ChunkVariant::V1_18{sections,..}=>sections.iter().position(|s|s.y==sy),_=>None};if key.dim==1&&sy>nether_y.div_euclid(16){continue;}if key.dim==1&&previous_y.is_some_and(|p|p>sy+1){gap.fill(true);}previous_y=Some(sy);
         for y in BlockY::iter().rev(){let height=BlockHeight::new(section.y,y).map_err(fail)?;if key.dim==1&&height.0>nether_y{continue;}
-            for z in BlockZ::iter(){for x in BlockX::iter(){let xz=LayerBlockCoords{x,z};let i=xz.offset();if complete[i]{continue;}let coords=SectionBlockCoords{xz,y};let block=section.section.block_at(coords).map_err(fail)?;
+            for &xz in &pending{let x=xz.x;let z=xz.z;let i=xz.offset();let coords=SectionBlockCoords{xz,y};let block=section.section.block_at(coords).map_err(fail)?;
                 if !gap[i]{if block.is_some_and(|b|air.iter().flatten().any(|a|std::ptr::eq(b,*a))){gap[i]=true;}else{continue;}}
                 if let Some(b)=block.filter(|b|b.block_color.is(BlockFlag::Opaque)){
-                    if layer.blocks[xz].is_none(){layer.blocks[xz]=Some(b.block_color);let biome=*section.biomes.biome_at(section.y,coords).map_err(fail)?;let idx=if let Some(i)=list.iter().position(|v|*v==biome){i}else{list.push(biome);list.len()-1};layer.biomes[xz]=NonZeroU16::new((idx+1) as u16);names[i]=biome_name(data,height.0,x.0 as usize,z.0 as usize).unwrap_or_default();if atlas.scale()>1{surface_names[i]=block_name(data,height.0,x.0 as usize,z.0 as usize).unwrap_or_default();}}
+                    if layer.blocks[xz].is_none(){layer.blocks[xz]=Some(b.block_color);let biome=*section.biomes.biome_at(section.y,coords).map_err(fail)?;let idx=if let Some(i)=list.iter().position(|v|*v==biome){i}else{list.push(biome);list.len()-1};layer.biomes[xz]=NonZeroU16::new((idx+1) as u16);names[i].push_str(biome_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default());if atlas.scale()>1{surface_names[i].push_str(block_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default());}}
                     if !b.block_color.is(BlockFlag::Water){layer.depths[xz]=Some(height);complete[i]=true;}
                 }else if layer.blocks[xz].is_none(){layer.block_light[xz]=section.block_light.block_light_at(coords);}
-            }}
+            }
+            pending.retain(|c|!complete[c.offset()]);
+            if pending.is_empty(){break;}
         }
-        if complete.iter().all(|v|*v){break;}
+        if pending.is_empty(){break;}
     }
     let coords=ChunkCoords{x:ChunkX::new(key.x.rem_euclid(32)),z:ChunkZ::new(key.z.rem_euclid(32))};let mut region=ProcessedRegion::default();region.biome_list=list;region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:layer.blocks,biomes:layer.biomes,depths:layer.depths}));
-    let map=render_map_chunk(&region,coords);let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),&surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?,names))
+    let map=render_map_chunk(&region,coords);let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?))
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn radius_boundaries(){let r=Radius{dim:0,x:0,z:0,blocks:16};assert!(r.contains(Key{dim:0,x:-1,z:0}));assert!(r.contains(Key{dim:0,x:1,z:0}));assert!(!r.contains(Key{dim:0,x:1,z:1}));assert!(!r.contains(Key{dim:1,x:0,z:0}));assert!(r.intersects_region(-1,0));assert!(!r.intersects_region(1,0));}}

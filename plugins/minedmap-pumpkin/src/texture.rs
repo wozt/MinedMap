@@ -7,7 +7,16 @@ const SIZE:u32=4;
 const EMBEDDED:&[u8]=include_bytes!("../generated/textures.json");
 #[cfg(not(target_arch="wasm32"))]
 const EMBEDDED:&[u8]=b"{}";
-pub struct Atlas { tiles:HashMap<String,Vec<u8>>, source:&'static str }
+struct PreparedTile { rgba:Vec<u8>, alpha:[f32;16], tint:[f32;16] }
+impl PreparedTile {
+    fn new(rgba:Vec<u8>)->Self{
+        let mean=(rgba.chunks_exact(4).map(|p|(p[0] as f32+p[1] as f32+p[2] as f32)/3.0).sum::<f32>()/16.0).max(1.0);
+        let alpha=std::array::from_fn(|i|rgba[i*4+3] as f32/255.0);
+        let tint=std::array::from_fn(|i|{let p=&rgba[i*4..i*4+4];let lum=(p[0] as f32+p[1] as f32+p[2] as f32)/3.0;(lum/mean).clamp(0.45,1.65)});
+        Self{rgba,alpha,tint}
+    }
+}
+pub struct Atlas { tiles:HashMap<String,PreparedTile>, source:&'static str }
 impl Atlas {
     pub fn load(path:&Path)->Result<Self,String>{
         let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"auto".into());
@@ -24,6 +33,7 @@ impl Atlas {
         if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
         let tiles:HashMap<String,Vec<u8>>=serde_json::from_slice(&bytes).map_err(|e|format!("Invalid texture atlas: {e}"))?;
         if tiles.len()>10000||tiles.iter().any(|(k,v)|k.len()>200||v.len()!=64){return Err("Invalid 4x4 texture atlas entries".into());}
+        let tiles:HashMap<_,_>=tiles.into_iter().map(|(k,v)|(k,PreparedTile::new(v))).collect();
         let source=if tiles.is_empty(){"classic"}else{source};
         tracing::info!("MinedMap: {} block textures loaded (4x4), source {}",tiles.len(),source);Ok(Self{tiles,source})
     }
@@ -41,11 +51,22 @@ impl Atlas {
             let shade=match (h,n,w){(Some(h),Some(n),Some(w))=> (1.0+((h-n) as f32+(h-w) as f32)*0.035).clamp(0.75,1.22),_=>1.0};
             let tile=names.get((z*16+x) as usize).and_then(|n|self.tiles.get(n.strip_prefix("minecraft:").unwrap_or(n)));
             let tint=color.is_some_and(|c|needs_biome(c)||c.is(BlockFlag::Water));
-            let mean=tile.map(|t|t.chunks_exact(4).map(|p|(p[0] as f32+p[1] as f32+p[2] as f32)/3.0).sum::<f32>()/16.0).unwrap_or(1.0).max(1.0);
             for ty in 0..SIZE{for tx in 0..SIZE{let mut rgb=[0u8;4];rgb[3]=p[3];
-                for ch in 0..3{let base=p[ch] as f32;let v=if let Some(t)=tile{let i=((ty*SIZE+tx)*4) as usize;let alpha=t[i+3] as f32/255.0;let lum=(t[i] as f32+t[i+1] as f32+t[i+2] as f32)/3.0;let tex=if tint{base*(lum/mean).clamp(0.45,1.65)}else{0.25*base+0.75*t[i+ch] as f32};base*(1.0-alpha)+tex*alpha}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
+                for ch in 0..3{let base=p[ch] as f32;let v=if let Some(t)=tile{let i=(ty*SIZE+tx) as usize;let alpha=t.alpha[i];let tex=if tint{base*t.tint[i]}else{0.25*base+0.75*t.rgba[i*4+ch] as f32};base*(1.0-alpha)+tex*alpha}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
                 out.put_pixel(x*SIZE+tx,z*SIZE+ty,Rgba(rgb));
             }}
         }}out
+    }
+}
+
+#[cfg(test)]
+mod cpu_0032_tests {
+    use super::*;
+    #[test]
+    fn prepared_texture_matches_original_math(){
+        let bytes:Vec<u8>=(0..64).map(|i|(i*37%256) as u8).collect();
+        let tile=PreparedTile::new(bytes.clone());
+        let mean=(bytes.chunks_exact(4).map(|p|(p[0] as f32+p[1] as f32+p[2] as f32)/3.0).sum::<f32>()/16.0).max(1.0);
+        for i in 0..16{let p=&bytes[i*4..i*4+4];let lum=(p[0] as f32+p[1] as f32+p[2] as f32)/3.0;assert_eq!(tile.alpha[i],p[3] as f32/255.0);assert_eq!(tile.tint[i],(lum/mean).clamp(0.45,1.65));}
     }
 }
