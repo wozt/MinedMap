@@ -3,7 +3,7 @@ use std::sync::{Arc,Mutex};
 use pumpkin_plugin_api::{Context,Server,command::{Command,CommandNode,CommandSender,CommandError,ConsumedArgs},command_wit::{Arg,ArgumentType,StringType},commands::CommandHandler,permission::{Permission,PermissionDefault,PermissionLevel},text::TextComponent};
 use crate::{State,offline::Radius};
 const PERM:&str="minedmap-pumpkin:admin";
-const HELP:&str="/minedmap fullrender [overworld|nether|end], radiusrender <blocks>, clearworld <dimension|all>, pause, resume, cancel, status, missingrender [dimension|all], budget <chunks>, timebudget <ms>, mintps <tps>, help. Offline render reads existing mounted or staged .pump regions.";
+const HELP:&str="/minedmap fullrender [overworld|nether|end], radiusrender <blocks>, clearworld <dimension|all>, pause, resume, cancel, status, missingrender [dimension|all], budget <chunks>, timebudget <ms>, mintps <tps>, help. Offline render reads saved chunks through Pumpkin API.";
 #[derive(Clone,Copy)]enum Action{Full(Option<usize>),Missing(Option<usize>),Tune(u8),Radius,Clear(Option<usize>),Pause,Resume,Cancel,Status,Help}
 struct Admin{state:Arc<Mutex<Option<State>>>,action:Action}
 fn failure(s:impl AsRef<str>)->CommandError{CommandError::CommandFailed(TextComponent::text(s.as_ref()))}
