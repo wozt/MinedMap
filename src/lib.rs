@@ -20,6 +20,8 @@ mod region_group;
 pub mod world;
 pub mod render;
 pub mod plugin_config;
+#[path = "core/pump_adapter.rs"]
+pub mod pump_adapter;
 
 #[cfg(not(target_arch = "wasm32"))]
 use minedmap_nbt as nbt;

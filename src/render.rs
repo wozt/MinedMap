@@ -234,6 +234,18 @@ pub fn render_map<'a>(
     image
 }
 
+/// Render one 16x16 chunk without allocating a whole 512x512 region image.
+/// Uses the same block colour algorithm as `render_map` and no external I/O.
+/// Missing neighbouring regions are treated as absent.
+pub fn render_map_chunk(centre: &ProcessedRegion, coords: ChunkCoords) -> image::RgbaImage {
+    let Some(chunk) = centre.chunks[coords].as_ref() else { return image::RgbaImage::new(16, 16); };
+    let group = RegionGroup::new(|x, z| if (x,z)==(0,0) { Some(centre) } else { None });
+    image::RgbaImage::from_fn(16,16,|x,z| {
+        let at = LayerBlockCoords { x: BlockX::new(x), z: BlockZ::new(z) };
+        image::Rgba(block_color_at(&group, chunk, coords, at).map(|c| [c[0] as u8,c[1] as u8,c[2] as u8,255]).unwrap_or_default())
+    })
+}
+
 /// Results of processing a region, before map-colour blending with neighbours.
 #[derive(Debug)]
 pub struct RegionOutput {
@@ -339,6 +351,8 @@ mod tests {
         assert_eq!(map.get_pixel(31, 47).0[3], 255);
         assert_eq!(map.get_pixel(15, 32).0[3], 0);
         assert_eq!(map.get_pixel(32, 32).0[3], 0);
+        let small = render_map_chunk(&output.processed, coords);
+        assert_eq!(small, image::imageops::crop_imm(&map, 16, 32, 16, 16).to_image());
         assert_eq!(output.lightmap.dimensions(), (512, 512));
         assert!(output.entities.block_entities.is_empty());
     }

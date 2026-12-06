@@ -21,6 +21,7 @@ pub struct PumpRegion<R> {
     /// Region Z coordinate.
     pub z: i32,
     entries: Vec<Entry>,
+    lookup: [u16; 1024],
 }
 
 impl<R: Read + Seek> PumpRegion<R> {
@@ -50,34 +51,59 @@ impl<R: Read + Seek> PumpRegion<R> {
                 bail!("Overlapping Pump chunk sectors");
             }
         }
-        Ok(Self { reader, x, z, entries })
+        let mut lookup = [u16::MAX; 1024];
+        for (i, entry) in entries.iter().enumerate() { lookup[entry.index] = i as u16; }
+        Ok(Self { reader, x, z, entries, lookup })
     }
 
     /// Number of populated chunk records.
     pub fn chunk_count(&self) -> usize { self.entries.len() }
 
+    /// Iterate over populated slots in their on-disk order.
+    pub fn chunk_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.entries.iter().map(|entry| entry.index)
+    }
+
+    /// Read and validate a single populated slot, without decoding other chunks.
+    pub fn read_raw_chunk(&mut self, index: usize) -> Result<Option<Vec<u8>>> {
+        let pos = *self.lookup.get(index).context("Pump slot outside region")?;
+        if pos == u16::MAX { return Ok(None); }
+        let entry = self.entries[pos as usize];
+        self.read_entry(entry).map(Some)
+    }
+
+    fn read_entry(&mut self, entry: Entry) -> Result<Vec<u8>> {
+        self.reader.seek(SeekFrom::Start(entry.start))?;
+        let mut record = vec![0u8; entry.len];
+        self.reader.read_exact(&mut record)?;
+        let len = u32::from_be_bytes(record[..4].try_into()?) as usize;
+        let checksum = u64::from_be_bytes(record[4..12].try_into()?);
+        if len > LIMIT { bail!("Pump chunk {} exceeds decompression limit", entry.index); }
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoder = zstd::stream::read::Decoder::new(&record[12..])?;
+        #[cfg(target_arch = "wasm32")]
+        let decoder = ruzstd::decoding::StreamingDecoder::new(&record[12..])
+            .map_err(|e| anyhow::anyhow!("Pump Zstandard header: {e:?}"))?;
+        let mut payload = Vec::with_capacity(len.min(1024*1024));
+        decoder.take(len as u64 + 1).read_to_end(&mut payload)?;
+        if payload.len() != len || xxhash_rust::xxh64::xxh64(&payload, 0) != checksum {
+            bail!("Pump chunk {} checksum or length mismatch", entry.index);
+        }
+        Ok(payload)
+    }
+
     /// Visit each verified, decompressed chunk payload.
     pub fn foreach_raw_chunk(mut self, mut f: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
-        for entry in self.entries {
-            self.reader.seek(SeekFrom::Start(entry.start))?;
-            let mut record = vec![0u8; entry.len];
-            self.reader.read_exact(&mut record)?;
-            let len = u32::from_be_bytes(record[..4].try_into()?) as usize;
-            let checksum = u64::from_be_bytes(record[4..12].try_into()?);
-            if len > LIMIT { bail!("Pump chunk {} exceeds decompression limit", entry.index); }
-            let decoder = zstd::stream::read::Decoder::new(&record[12..])?;
-            let mut payload = Vec::with_capacity(len.min(1024*1024));
-            decoder.take(len as u64 + 1).read_to_end(&mut payload)?;
-            if payload.len() != len || xxhash_rust::xxh64::xxh64(&payload, 0) != checksum {
-                bail!("Pump chunk {} checksum or length mismatch", entry.index);
-            }
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            let payload = self.read_entry(entry)?;
             f(entry.index, &payload)?;
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::io::Cursor;
@@ -109,6 +135,14 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(count, 1);
+    }
+    #[test]
+    fn random_access() {
+        let mut region = PumpRegion::new(Cursor::new(fixture())).unwrap();
+        assert_eq!(region.chunk_indices().collect::<Vec<_>>(), vec![37]);
+        assert_eq!(region.read_raw_chunk(37).unwrap().as_deref(), Some(b"PCHK\x01test payload".as_slice()));
+        assert!(region.read_raw_chunk(38).unwrap().is_none());
+        assert!(region.read_raw_chunk(1024).is_err());
     }
     #[test]
     fn rejects_bad_checksum() {

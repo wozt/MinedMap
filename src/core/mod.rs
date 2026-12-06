@@ -5,7 +5,7 @@ mod entity_collector;
 mod metadata_writer;
 use crate::region_group;
 mod region_processor;
-mod pump_adapter;
+use crate::pump_adapter;
 mod tile_collector;
 mod tile_merger;
 mod tile_mipmapper;

@@ -1,0 +1,77 @@
+//! Offline fullrender from explicitly staged, read-only-in-practice Pump snapshots.
+//! No chunk tickets, world writes, generation, or sandbox escapes.
+use std::{collections::VecDeque, fs, io::Cursor, num::NonZeroU16, path::{Path,PathBuf}};
+use minedmap::{pump_adapter::PumpRegistry, render::{ProcessedChunk,ProcessedRegion,render_map_chunk,render_chunk_lightmap},resource::{BlockTypes,BiomeTypes,BlockFlag,Biome},types::*,world::{self,de,layer::{LayerData,BlockHeight}}};
+use minedmap_nbt::region::pump::PumpRegion;
+use image::{DynamicImage,ImageFormat};
+use crate::cache::{Cache,Key,DIMENSIONS};
+const MAX_INPUTS:usize=65536;
+#[derive(Clone,Copy)]pub struct Radius{pub dim:usize,pub x:i32,pub z:i32,pub blocks:i32}
+impl Radius{
+    fn contains(self,k:Key)->bool{if k.dim!=self.dim{return false;}let nearest=|c:i32,p:i32|{let a=i64::from(c)*16;let b=a+15;let p=i64::from(p);p-p.clamp(a,b)};let dx=nearest(k.x,self.x);let dz=nearest(k.z,self.z);dx*dx+dz*dz<=i64::from(self.blocks).pow(2)}
+    fn intersects_region(self,x:i32,z:i32)->bool{let nearest=|c:i32,p:i32|{let a=i64::from(c)*512;let b=a+511;let p=i64::from(p);p-p.clamp(a,b)};let dx=nearest(x,self.x);let dz=nearest(z,self.z);dx*dx+dz*dz<=i64::from(self.blocks).pow(2)}
+}
+struct Input{dim:usize,x:i32,z:i32,path:PathBuf}
+struct Current{input:Input,reader:PumpRegion<fs::File>,indices:VecDeque<usize>}
+pub struct Job{files:VecDeque<Input>,current:Option<Current>,registry:PumpRegistry,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>}
+fn fail(e:impl std::fmt::Display)->String{e.to_string()}
+fn filename(path:&Path)->Option<(i32,i32)>{let s=path.file_name()?.to_str()?.strip_prefix("r.")?.strip_suffix(".pump")?;let (x,z)=s.split_once('.')?;let(x,z)=(x.parse::<i32>().ok()?,z.parse::<i32>().ok()?);if x.unsigned_abs()>58594||z.unsigned_abs()>58594{return None;}Some((x,z))}
+impl Job{
+    pub fn new(root:&Path,world:&str,dim:Option<usize>,radius:Option<Radius>)->Result<Self,String>{
+        let root=root.join("offline");let marker=fs::read_to_string(root.join("world.txt")).map_err(|e|format!("Offline snapshot missing (data/offline/world.txt): {e}"))?;
+        if marker.trim()!=world{return Err("Offline snapshot world.txt does not match configured world".into());}
+        let registry=PumpRegistry::load(&root.join("pump-5023.tsv")).map_err(fail)?;let mut files=Vec::new();
+        for (i,d) in DIMENSIONS.iter().enumerate(){if dim.is_some_and(|v|v!=i)||radius.is_some_and(|r|r.dim!=i){continue;}let dir=root.join(d).join("region");let entries=match fs::read_dir(&dir){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(fail(e))};
+            for entry in entries{let entry=entry.map_err(fail)?;if !entry.file_type().map_err(fail)?.is_file(){continue;}let path=entry.path();let Some((x,z))=filename(&path)else{continue;};if radius.is_some_and(|r|!r.intersects_region(x,z)){continue;}if files.len()>=MAX_INPUTS{return Err("Too many staged region files".into());}files.push(Input{dim:i,x,z,path});}
+        }
+        if files.is_empty(){return Err("No staged .pump terrain regions match this render. See docs/pump-plugin-offline.md".into());}
+        files.sort_by_key(|v|(v.dim,v.x,v.z));let total=files.len();Ok(Self{files:files.into(),current:None,registry,radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None})
+    }
+    fn error(&mut self,message:String){self.errors=self.errors.saturating_add(1);tracing::warn!("MinedMap offline: {message}");self.last_error=Some(message);}
+    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"last_error":self.last_error,"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
+    /// A single region open or a single verified chunk per invocation.
+    /// Returns true only after all matching staged region files are exhausted.
+    pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32)->bool{
+        if self.current.is_none(){let Some(input)=self.files.pop_front()else{return true;};let opened=fs::File::open(&input.path).map_err(fail).and_then(|f|PumpRegion::new(f).map_err(fail));match opened{Ok(reader) if (reader.x,reader.z)==(input.x,input.z)=>{let indices=reader.chunk_indices().collect::<VecDeque<_>>();self.current=Some(Current{input,reader,indices});},Ok(_)=>{self.error(format!("Region header coordinates disagree with {}",input.path.display()));self.regions_done+=1;},Err(e)=>{self.error(format!("{}: {e}",input.path.display()));self.regions_done+=1;}}return false;}
+        let Some(mut current)=self.current.take()else{return false;};let Some(slot)=current.indices.pop_front()else{self.regions_done+=1;return false;};
+        let key=Key{dim:current.input.dim,x:current.input.x*32+(slot%32) as i32,z:current.input.z*32+(slot/32) as i32};
+        if self.radius.is_none_or(|r|r.contains(key)){
+            self.scanned+=1;
+            let result=(||->Result<(),String>{
+                let raw=current.reader.read_raw_chunk(slot).map_err(fail)?.ok_or("Missing staged chunk record")?;
+                let data=if raw.starts_with(b"PCHK"){self.registry.decode(&raw,key.x,key.z).map_err(fail)?}else if raw.first()==Some(&10){fastnbt::from_bytes::<de::Chunk>(&raw).map_err(fail)?}else{return Err("Unsupported staged chunk payload".into());};
+                let (map,light,grid)=render(&data,key,blocks,biomes,nether_y)?;cache.save(key,&map,&light,&grid)
+            })();
+            match result{Ok(())=>self.rendered+=1,Err(e)=>self.error(format!("{} chunk ({},{}): {e}",DIMENSIONS[key.dim],key.x,key.z))}
+        }
+        self.current=Some(current);false
+    }
+}
+fn png(image:DynamicImage)->Result<Vec<u8>,String>{let mut out=Cursor::new(Vec::new());image.write_to(&mut out,ImageFormat::Png).map_err(fail)?;Ok(out.into_inner())}
+// Names for the cursor footer come from the original modern biome palette,
+// never by guessing a biome from its colour. Legacy chunks keep an empty name.
+fn biome_name(data:&de::Chunk,y:i32,x:usize,z:usize)->Option<String>{
+    let de::ChunkVariant::V1_18{sections,..}=&data.chunk else{return None;};let section=sections.iter().find(|s|s.y==y.div_euclid(16))?;let de::SectionV1_18Variant::V1_18{biomes,..}=&section.section else{return None;};
+    if biomes.palette.len()==1{return biomes.palette.first().cloned();}let n=biomes.palette.len();if !(2..=64).contains(&n){return None;}let bits=(usize::BITS-(n-1).leading_zeros()) as usize;let per=64/bits;let i=(y.rem_euclid(16) as usize/4)*16+(z/4)*4+x/4;let packed=biomes.data.as_ref()?;let word=*packed.get(i/per)? as u64;let index=(word>>((i%per)*bits))&((1u64<<bits)-1);biomes.palette.get(index as usize).cloned()
+}
+fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32)->Result<(Vec<u8>,Vec<u8>,Vec<String>),String>{
+    let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
+    let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let mut names=vec![String::new();256];let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
+    let air=[blocks.get("minecraft:air"),blocks.get("minecraft:cave_air"),blocks.get("minecraft:void_air")];
+    for section in chunk.sections().rev(){
+        let sy=section.y.0;if key.dim==1&&sy>nether_y.div_euclid(16){continue;}if key.dim==1&&previous_y.is_some_and(|p|p>sy+1){gap.fill(true);}previous_y=Some(sy);
+        for y in BlockY::iter().rev(){let height=BlockHeight::new(section.y,y).map_err(fail)?;if key.dim==1&&height.0>nether_y{continue;}
+            for z in BlockZ::iter(){for x in BlockX::iter(){let xz=LayerBlockCoords{x,z};let i=xz.offset();if complete[i]{continue;}let coords=SectionBlockCoords{xz,y};let block=section.section.block_at(coords).map_err(fail)?;
+                if !gap[i]{if block.is_some_and(|b|air.iter().flatten().any(|a|std::ptr::eq(b,*a))){gap[i]=true;}else{continue;}}
+                if let Some(b)=block.filter(|b|b.block_color.is(BlockFlag::Opaque)){
+                    if layer.blocks[xz].is_none(){layer.blocks[xz]=Some(b.block_color);let biome=*section.biomes.biome_at(section.y,coords).map_err(fail)?;let idx=if let Some(i)=list.iter().position(|v|*v==biome){i}else{list.push(biome);list.len()-1};layer.biomes[xz]=NonZeroU16::new((idx+1) as u16);names[i]=biome_name(data,height.0,x.0 as usize,z.0 as usize).unwrap_or_default();}
+                    if !b.block_color.is(BlockFlag::Water){layer.depths[xz]=Some(height);complete[i]=true;}
+                }else if layer.blocks[xz].is_none(){layer.block_light[xz]=section.block_light.block_light_at(coords);}
+            }}
+        }
+        if complete.iter().all(|v|*v){break;}
+    }
+    let coords=ChunkCoords{x:ChunkX::new(key.x.rem_euclid(32)),z:ChunkZ::new(key.z.rem_euclid(32))};let mut region=ProcessedRegion::default();region.biome_list=list;region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:layer.blocks,biomes:layer.biomes,depths:layer.depths}));
+    let map=render_map_chunk(&region,coords);let light=render_chunk_lightmap(layer.block_light);Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?,names))
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn radius_boundaries(){let r=Radius{dim:0,x:0,z:0,blocks:16};assert!(r.contains(Key{dim:0,x:-1,z:0}));assert!(r.contains(Key{dim:0,x:1,z:0}));assert!(!r.contains(Key{dim:0,x:1,z:1}));assert!(!r.contains(Key{dim:1,x:0,z:0}));assert!(r.intersects_region(-1,0));assert!(!r.intersects_region(1,0));}}

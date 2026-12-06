@@ -47,7 +47,7 @@ struct Client {
     sent: usize,
 }
 impl Client {
-    fn step(&mut self, now: u64, route: &impl Fn(&str) -> Response) -> bool {
+    fn step(&mut self, now: u64, route: &mut impl FnMut(&str) -> Response) -> bool {
         if now.saturating_sub(self.born) >= MAX_AGE { return false; }
         if self.reply.is_none() {
             let mut buf = [0u8; 2048];
@@ -87,10 +87,10 @@ impl HttpServer {
         listener.set_nonblocking(true)?;
         Ok(Self { listener, clients: Vec::new(), tick: 0 })
     }
-    pub fn poll(&mut self, route: impl Fn(&str) -> Response) {
+    pub fn poll(&mut self, mut route: impl FnMut(&str) -> Response) {
         self.tick = self.tick.saturating_add(1);
         let now = self.tick;
-        self.clients.retain_mut(|client| client.step(now, &route));
+        self.clients.retain_mut(|client| client.step(now, &mut route));
         // Bound accepts, allocations and bytes per tick; never wait for clients.
         for _ in 0..2 {
             if self.clients.len() >= MAX_CLIENTS { break; }
