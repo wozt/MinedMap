@@ -1,4 +1,4 @@
-# MinedMap ~
+# MinedMap
 
 * Render beautiful maps of your [Minecraft](https://minecraft.net/) worlds!
 * Put them on a webserver and view them in your browser!
