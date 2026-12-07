@@ -19,7 +19,9 @@ fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/j
 fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview-0040.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0047.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/z1-atlas.bin"=>match capture.cache.as_ref(){Some(c)=>Response::new("200 OK","application/octet-stream",c.published().atlas_bytes()),None=>Response::text("503 Service Unavailable","Cache not ready")},
+        "/z1-worker.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("z1-worker.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),
         "/leaflet.css"=>Response::new("200 OK","text/css; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.css").as_slice()),
         "/status.json"=>json(capture.status_json()),
@@ -30,7 +32,7 @@ fn route(capture:&Capture,path:&str)->Response{
                 return Response::text("400 Bad Request","Invalid zoom viewport");
             }
             if let ["","zoom-tile",dim,level,x,z,kind]=parts.as_slice(){
-                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if matches!(*kind,"map.webp"|"light.webp"){if let Some(webp)=capture.cache.as_ref().and_then(|c|c.published().image(k.dim,level,k.x,k.z,*kind=="light.webp")){return Response::new("200 OK","image/webp",webp);}}}
+                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if level==1&&*kind=="blocks.bin"{if let Some(raw)=capture.cache.as_ref().and_then(|c|c.published().blocks(k.dim,k.x,k.z)){return Response::new("200 OK","application/octet-stream",raw);}}if matches!(*kind,"map.webp"|"light.webp"){if let Some(webp)=capture.cache.as_ref().and_then(|c|c.published().image(k.dim,level,k.x,k.z,*kind=="light.webp")){return Response::new("200 OK","image/webp",webp);}}}
                 return Response::text("404 Not Found","Zoom tile not ready");
             }
             if let ["","biome",dim,x,z]=parts.as_slice(){

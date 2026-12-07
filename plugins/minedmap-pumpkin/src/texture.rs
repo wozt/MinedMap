@@ -9,6 +9,7 @@ const RGBA_BYTES:usize=PIXELS*4;
 const EMBEDDED:&[u8]=include_bytes!("../generated/textures.json");
 #[cfg(not(target_arch="wasm32"))]
 const EMBEDDED:&[u8]=b"{}";
+#[derive(Clone)]
 struct PreparedTile { rgba:Vec<u8>, alpha:[f32;PIXELS], tint:[f32;PIXELS] }
 impl PreparedTile {
     fn new(rgba:Vec<u8>)->Self{
@@ -18,7 +19,8 @@ impl PreparedTile {
         Self{rgba,alpha,tint}
     }
 }
-pub struct Atlas { tiles:HashMap<String,PreparedTile>, source:&'static str }
+#[derive(Clone)]
+pub struct Atlas { tiles:HashMap<String,PreparedTile>, ordered:Vec<PreparedTile>, ids:HashMap<String,u16>, source:&'static str }
 impl Atlas {
     pub fn load(path:&Path)->Result<Self,String>{
         let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"embedded".into());
@@ -35,30 +37,40 @@ impl Atlas {
         if bytes.len()>16*1024*1024{return Err("Texture atlas exceeds 16 MiB".into());}
         let tiles:HashMap<String,Vec<u8>>=serde_json::from_slice(&bytes).map_err(|e|format!("Invalid texture atlas: {e}"))?;
         if tiles.len()>10000||tiles.iter().any(|(k,v)|k.len()>200||v.len()!=RGBA_BYTES){return Err("Invalid 8x8 texture atlas entries; regenerate textures.json from the original JAR/resource pack with tools/generate_texture_atlas.py (0041), or use embedded mode".into());}
-        let tiles:HashMap<_,_>=tiles.into_iter().map(|(k,v)|(k,PreparedTile::new(v))).collect();
+        let tiles:HashMap<String,PreparedTile>=tiles.into_iter().map(|(k,v)|(k,PreparedTile::new(v))).collect();
         let source=if tiles.is_empty(){"classic"}else{source};
-        tracing::info!("MinedMap: {} block textures loaded (8x8), source {}",tiles.len(),source);Ok(Self{tiles,source})
+        tracing::info!("MinedMap: {} block textures loaded (8x8), source {}",tiles.len(),source);{let mut keys:Vec<_>=tiles.keys().cloned().collect();keys.sort();let ordered=keys.iter().map(|k|tiles[k].clone()).collect();let ids=keys.into_iter().enumerate().map(|(i,k)|(k,(i+1) as u16)).collect();Ok(Self{tiles,ordered,ids,source})}
     }
     pub fn source(&self)->&str{self.source}
     pub fn len(&self)->usize{self.tiles.len()}
     pub fn scale(&self)->u32{if self.tiles.is_empty(){1}else{SIZE}}
-    pub fn apply(&self,base:RgbaImage,chunk:&ProcessedChunk,names:&[String])->RgbaImage{
-        if self.tiles.is_empty(){return base;}
-        let mut out=RgbaImage::new(16*SIZE,16*SIZE);
+    // Record: texture ID LE u16, base RGBA, exact relief f32 LE, biome tint flag.
+    pub fn recipes(&self,base:RgbaImage,chunk:&ProcessedChunk,names:&[String])->Vec<u8>{
+        let mut out=vec![0;16*16*11];
         for z in 0..16u32{for x in 0..16u32{
-            let p=base.get_pixel(x,z).0; if p[3]==0{continue;}
+            let p=base.get_pixel(x,z).0;if p[3]==0{continue;}
             let coord=|x,z|LayerBlockCoords{x:BlockX::new(x),z:BlockZ::new(z)};
             let c=coord(x,z);let color=chunk.blocks[c];
             let h=chunk.depths[c].map(|v|v.0);let n=chunk.depths[coord(x,z.saturating_sub(1))].map(|v|v.0);let w=chunk.depths[coord(x.saturating_sub(1),z)].map(|v|v.0);
-            let shade=match (h,n,w){(Some(h),Some(n),Some(w))=> (1.0+((h-n) as f32+(h-w) as f32)*0.035).clamp(0.75,1.22),_=>1.0};
-            let tile=names.get((z*16+x) as usize).and_then(|n|self.tiles.get(n.strip_prefix("minecraft:").unwrap_or(n)));
-            let tint=color.is_some_and(|c|needs_biome(c)||c.is(BlockFlag::Water));
-            for ty in 0..SIZE{for tx in 0..SIZE{let mut rgb=[0u8;4];rgb[3]=p[3];
-                for ch in 0..3{let base=p[ch] as f32;let v=if let Some(t)=tile{let i=(ty*SIZE+tx) as usize;let alpha=t.alpha[i];let tex=if tint{base*t.tint[i]}else{t.rgba[i*4+ch] as f32};base*(1.0-alpha)+tex*alpha}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
-                out.put_pixel(x*SIZE+tx,z*SIZE+ty,Rgba(rgb));
-            }}
+            let shade:f32=if self.tiles.is_empty(){1.0}else{match (h,n,w){(Some(h),Some(n),Some(w))=>(1.0+((h-n) as f32+(h-w) as f32)*0.035).clamp(0.75,1.22),_=>1.0}};
+            let id=names.get((z*16+x) as usize).and_then(|n|self.ids.get(n.strip_prefix("minecraft:").unwrap_or(n))).copied().unwrap_or(0);
+            let i=(z*16+x) as usize*11;out[i..i+2].copy_from_slice(&id.to_le_bytes());out[i+2..i+6].copy_from_slice(&p);out[i+6..i+10].copy_from_slice(&shade.to_le_bytes());out[i+10]=u8::from(color.is_some_and(|c|needs_biome(c)||c.is(BlockFlag::Water)));
         }}out
     }
+    pub fn binary_atlas(&self)->Vec<u8>{self.ordered.iter().flat_map(|t|t.rgba.iter().copied()).collect()}
+    pub fn fingerprint(&self)->u64{let mut keys:Vec<_>=self.ids.iter().collect();keys.sort_by_key(|(_,id)|**id);let mut h=xxhash_rust::xxh64::xxh64(&self.binary_atlas(),0);for (key,_) in keys{h=xxhash_rust::xxh64::xxh64(key.as_bytes(),h);}h}
+    pub fn render_recipes(&self,raw:&[u8],blocks:u32)->RgbaImage{
+        let mut out=RgbaImage::new(blocks*8,blocks*8);
+        for (i,p) in raw.chunks_exact(11).enumerate(){if p[5]==0{continue;}
+            let id=u16::from_le_bytes([p[0],p[1]]) as usize;let tile=id.checked_sub(1).and_then(|i|self.ordered.get(i));let shade=f32::from_le_bytes(p[6..10].try_into().unwrap());
+            for ty in 0..8u32{for tx in 0..8u32{let j=(ty*8+tx) as usize;let mut rgb=[0,0,0,p[5]];
+                for ch in 0..3{let base=p[2+ch] as f32;let v=if let Some(t)=tile{let a=t.alpha[j];let tex=if p[10]!=0{base*t.tint[j]}else{t.rgba[j*4+ch] as f32};base*(1.0-a)+tex*a}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
+                out.put_pixel((i as u32%blocks)*8+tx,(i as u32/blocks)*8+ty,Rgba(rgb));
+            }}
+        }out
+    }
+    #[cfg(test)] pub fn empty_for_test()->Self{Self{tiles:HashMap::new(),ordered:Vec::new(),ids:HashMap::new(),source:"classic"}}
+
 }
 
 #[cfg(test)]

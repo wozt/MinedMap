@@ -129,7 +129,7 @@ fn block_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)
     let idx=if n==1{0}else{let bits=((usize::BITS-(n-1).leading_zeros()) as usize).max(4);let per=64/bits;let i=y.rem_euclid(16) as usize*256+z*16+x;let word=*block_states.data.as_ref()?.get(i/per)? as u64;((word>>((i%per)*bits))&((1u64<<bits)-1)) as usize};
     Some(block_states.palette.get(idx)?.as_ref())
 }
-fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(RgbaImage,RgbaImage),String>{
+fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(Vec<u8>,RgbaImage),String>{
     scratch.reset();
     let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
     let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
@@ -150,6 +150,6 @@ fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y
         if pending.is_empty(){break;}
     }
     let coords=ChunkCoords{x:ChunkX::new(key.x.rem_euclid(32)),z:ChunkZ::new(key.z.rem_euclid(32))};let mut region=ProcessedRegion::default();region.biome_list=list;region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:layer.blocks,biomes:layer.biomes,depths:layer.depths}));
-    let map=render_map_chunk(&region,coords);let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((map,DynamicImage::ImageLumaA8(light).to_rgba8()))
+    let map=render_map_chunk(&region,coords);let map=atlas.recipes(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((map,DynamicImage::ImageLumaA8(light).to_rgba8()))
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn radius_boundaries(){let r=Radius{dim:0,x:0,z:0,blocks:16};assert!(r.contains(Key{dim:0,x:-1,z:0}));assert!(r.contains(Key{dim:0,x:1,z:0}));assert!(!r.contains(Key{dim:0,x:1,z:1}));assert!(!r.contains(Key{dim:1,x:0,z:0}));assert!(r.intersects_region(-1,0));assert!(!r.intersects_region(1,0));}}

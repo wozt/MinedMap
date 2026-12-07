@@ -56,6 +56,8 @@ MINEDMAP_BIND = "127.0.0.1"
                     assert status["texture_count"] >= 1000, status
                     assert status["texture_pixels_per_block"] == 8, status
                     assert status["texture_patch"] == "0041", status
+                    assert status["image_patch"] == "0047", status
+                    assert status["z1_codec"] == "browser-blocks", status
                     print("MinedMap status:", json.dumps(status), flush=True)
                     break
                 except (OSError, ValueError):

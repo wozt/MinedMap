@@ -35,6 +35,8 @@ jobs:
         run: cargo test --locked --manifest-path plugins/minedmap-pumpkin/Cargo.toml
       - name: Check browser JavaScript
         run: node --check plugins/minedmap-pumpkin/src/preview.js
+      - name: Browser Z1 recipe regression
+        run: node tools/test_minedmap_z1_0047.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas
