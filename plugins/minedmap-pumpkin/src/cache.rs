@@ -35,11 +35,6 @@ fn is_webp(b:&[u8])->bool{b.starts_with(b"RIFF")&&b.get(8..12)==Some(b"WEBP".as_
 fn lossless(img:&RgbaImage)->Result<Vec<u8>,String>{let mut b=Vec::new();image::codecs::webp::WebPEncoder::new_lossless(&mut b).write_image(img.as_raw(),img.width(),img.height(),ExtendedColorType::Rgba8).map_err(err)?;Ok(b)}
 fn load_webp(path:&Path,size:u32)->Result<RgbaImage,String>{let b=read_limited(path,MAX_IMAGE)?;if !is_webp(&b){return Err("Not a WebP image".into());}let img=image::load_from_memory_with_format(&b,image::ImageFormat::WebP).map_err(err)?.to_rgba8();if img.dimensions()!=(size,size){return Err("Invalid WebP dimensions".into());}Ok(img)}
 // 0040: exact nearest-neighbor sampling, no interpolated colors.
-fn quality(level:u8)->u8{match level{2|3=>90,4|5=>90,_=>90}}
-fn lossy(img:&RgbaImage,level:u8)->Result<Vec<u8>,String>{
-    tola_webp::encode_rgba(img.as_raw(),img.width(),img.height(),quality(level))
-        .map_err(|e|format!("WebP encode: {e:?}"))
-}
 fn reduce(img:&RgbaImage)->RgbaImage{
     imageops::resize(img,256,256,FilterType::Nearest)
 }
@@ -85,8 +80,8 @@ impl Published{
     fn published_image(&self,k:TileKey,rev:u64,light:bool)->PathBuf{if k.level==1{self.base_image(k,rev,light)}else{self.public_image(k,light)}}
     fn stamp(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.stamp",k.stem()))}
     fn dirty(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.dirty",k.stem()))}
-    fn has_files(&self,k:TileKey,rev:u64)->bool{(if k.level==1{self.recipes(k,rev).is_file()}else{self.public_image(k,false).is_file()&&(k.level==MAX_LEVEL||self.exact(k).is_file())})&&self.published_image(k,rev,true).is_file()}
-    pub fn image(&self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{let k=TileKey{dim,level,x,z};if !k.valid(){return None;}let rev=*self.versions.get(&k)?;if k.level==1&&!light{return None;}let b=read_limited(&self.published_image(k,rev,light),MAX_IMAGE).ok()?;is_webp(&b).then_some(b)}
+    fn has_files(&self,k:TileKey,rev:u64)->bool{(if k.level==1{self.recipes(k,rev).is_file()}else if k.level<=3{self.exact(k).is_file()}else{self.public_image(k,false).is_file()&&(k.level==MAX_LEVEL||self.exact(k).is_file())})&&self.published_image(k,rev,true).is_file()}
+    pub fn image(&self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{let k=TileKey{dim,level,x,z};if !k.valid(){return None;}let rev=*self.versions.get(&k)?;if k.level<=3&&!light{return None;}let b=read_limited(&self.published_image(k,rev,light),MAX_IMAGE).ok()?;is_webp(&b).then_some(b)}
     pub fn index(&self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->Value{
         let lo=TileKey{dim,level,x:x0,z:z0};let hi=TileKey{dim,level,x:x1,z:z1};if !lo.valid()||!hi.valid()||x0>x1||z0>z1||i64::from(x1-x0+1)*i64::from(z1-z0+1)>1024{return json!({"tiles":[],"pending":0,"limited":true});}
         let mut tiles=Vec::new();let mut absent=Vec::new();for z in z0..=z1{for x in x0..=x1{let k=TileKey{dim,level,x,z};if let Some(v)=self.versions.get(&k){tiles.push(json!([x,z,hex(*v)]));}else{absent.push([x,z]);}}}json!({"tiles":tiles,"absent":absent,"pending":0,"limited":false})
@@ -101,7 +96,7 @@ pub struct Cache{published:Published,pending:Option<Pending>,dirty:BTreeSet<Tile
 impl Cache{
     pub fn open(root:&Path,world:&str,_nether_y:i32,atlas:Atlas)->Result<Self,String>{
         if world.is_empty()||world.len()>100||world=="."||world==".."||world.contains('/')||world.contains('\\')||world.contains('\0'){return Err("Invalid world ID".into());}
-        let atlas_id=atlas.fingerprint();let root=root.join("maps-v3").join(world).join(format!("{atlas_id:016x}"));let mut c=Self{published:Published{atlas,atlas_id,root,versions:BTreeMap::new(),bases:BTreeMap::new()},pending:None,dirty:BTreeSet::new(),queue:VecDeque::new(),regions:std::array::from_fn(|_|BTreeMap::new()),counts:[0;3],built:0,errors:0,last_error:None,base_commits:0,parent_updates:BTreeMap::new(),coalesced:0};
+        let atlas_id=atlas.fingerprint();let root=root.join("maps-v4").join(world).join(format!("{atlas_id:016x}"));let mut c=Self{published:Published{atlas,atlas_id,root,versions:BTreeMap::new(),bases:BTreeMap::new()},pending:None,dirty:BTreeSet::new(),queue:VecDeque::new(),regions:std::array::from_fn(|_|BTreeMap::new()),counts:[0;3],built:0,errors:0,last_error:None,base_commits:0,parent_updates:BTreeMap::new(),coalesced:0};
         for dim in 0..3{for level in 1..=MAX_LEVEL{let sample=TileKey{dim,level,x:0,z:0};let dir=c.published.work(sample);fs::create_dir_all(&dir).map_err(err)?;fs::create_dir_all(c.published.dir(sample)).map_err(err)?;
             for e in fs::read_dir(&dir).map_err(err)?{let e=e.map_err(err)?;if !e.file_type().map_err(err)?.is_file(){continue;}let name=e.file_name();let Some(name)=name.to_str()else{continue;};let Some((stem,ext))=name.rsplit_once('.')else{continue;};let Some((x,z))=parse_stem(stem)else{continue;};let k=TileKey{dim,level,x,z};if !k.valid(){continue;}
                 match ext{
@@ -159,9 +154,10 @@ impl Cache{
         // 0046: keep durable Z1 exact, but store aggregated zoom tiles compactly.
         // Parent tiles are never used as composition sources for higher levels: the
         // pyramid is still built from exact child images via nearest reduction.
-        let a=lossy(map,k.level)?;let size=(64u32<<(k.level-1)).min(512);let b=lossless(&imageops::resize(light,size,size,FilterType::Nearest))?;
+        let size=(64u32<<(k.level-1)).min(512);let b=lossless(&imageops::resize(light,size,size,FilterType::Nearest))?;
         if k.level<MAX_LEVEL{atomic(&self.published.exact(k),&lossless(&reduce(map))?)?;}
-        atomic(&self.published.public_image(k,false),&a)?;atomic(&self.published.public_image(k,true),&b)?;
+        let map_bytes=if k.level>=4{Some(lossless(map)?)}else{None};
+        if let Some(a)=map_bytes.as_ref(){atomic(&self.published.public_image(k,false),a)?;}atomic(&self.published.public_image(k,true),&b)?;
         atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
         self.published.versions.insert(k,rev);self.built+=1;Ok(())
     }
@@ -199,7 +195,7 @@ impl Cache{
         let mut records=vec![0;256*11];for p in records.chunks_exact_mut(11){p[2..6].copy_from_slice(&[80,120,40,255]);p[6..10].copy_from_slice(&1f32.to_le_bytes());}
         let light=RgbaImage::from_pixel(16,16,image::Rgba([1,2,3,255]));let grid=vec!["minecraft:plains".to_owned();256];c.save(key,&records,&light,&grid).unwrap();c.flush_pending().unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
         let raw=unpack_recipes(&c.published().blocks(0,-1,-1).unwrap()).unwrap();assert_eq!(&raw[(48*64+48)*11..(48*64+49)*11],&records[..11]);assert!(c.published().image(0,1,-1,-1,false).is_none());
-        let mut expected=atlas.render_recipes(&raw,64);for level in 2..=9{let mut next=RgbaImage::new(512,512);imageops::replace(&mut next,&reduce(&expected),256,256);expected=next;let k=TileKey{dim:0,level,x:-1,z:-1};if level<9{assert_eq!(load_webp(&c.published.exact(k),256).unwrap(),reduce(&expected));}let bytes=c.published().image(0,level,-1,-1,false).unwrap();assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8().dimensions(),(512,512));let size=(64u32<<(level-1)).min(512);let lit=c.published().image(0,level,-1,-1,true).unwrap();assert_eq!(image::load_from_memory(&lit).unwrap().to_rgba8().dimensions(),(size,size));}
+        let mut expected=atlas.render_recipes(&raw,64);for level in 2..=9{let mut next=RgbaImage::new(512,512);imageops::replace(&mut next,&reduce(&expected),256,256);expected=next;let k=TileKey{dim:0,level,x:-1,z:-1};if level<9{assert_eq!(load_webp(&c.published.exact(k),256).unwrap(),reduce(&expected));}if level<=3{assert!(c.published().image(0,level,-1,-1,false).is_none());}else{let bytes=c.published().image(0,level,-1,-1,false).unwrap();assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8(),expected);}let size=(64u32<<(level-1)).min(512);let lit=c.published().image(0,level,-1,-1,true).unwrap();assert_eq!(image::load_from_memory(&lit).unwrap().to_rgba8().dimensions(),(size,size));}
         drop(c);let c=Cache::open(&root,"test",127,atlas).unwrap();assert_eq!(c.count(0),1);assert!(c.dirty.is_empty());assert_eq!(c.published().biome(key,0,0).as_deref(),Some("minecraft:plains"));
         let k=TileKey{dim:0,level:2,x:-1,z:-1};fs::remove_file(c.published.exact(k)).unwrap();drop(c);let mut c=Cache::open(&root,"test",127,Atlas::empty_for_test()).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert!(c.published.exact(k).is_file());records[2]=99;c.save(key,&records,&light,&grid).unwrap();c.flush_pending().unwrap();assert_eq!(c.count(0),1);assert_eq!(c.dirty.len(),8);drop(c);let mut c=Cache::open(&root,"test",127,Atlas::empty_for_test()).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert_eq!(c.clear_dim(0).unwrap(),9);fs::remove_dir_all(root).unwrap();
     }
