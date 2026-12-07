@@ -59,6 +59,7 @@ impl Atlas {
     }
     pub fn binary_atlas(&self)->Vec<u8>{self.ordered.iter().flat_map(|t|t.rgba.iter().copied()).collect()}
     pub fn fingerprint(&self)->u64{let mut keys:Vec<_>=self.ids.iter().collect();keys.sort_by_key(|(_,id)|**id);let mut h=xxhash_rust::xxh64::xxh64(&self.binary_atlas(),0);for (key,_) in keys{h=xxhash_rust::xxh64::xxh64(key.as_bytes(),h);}h}
+    #[cfg(test)]
     pub fn render_recipes(&self,raw:&[u8],blocks:u32)->RgbaImage{
         let mut out=RgbaImage::new(blocks*8,blocks*8);
         for (i,p) in raw.chunks_exact(11).enumerate(){if p[5]==0{continue;}
@@ -69,6 +70,19 @@ impl Atlas {
             }}
         }out
     }
+    pub fn render_recipes_scaled(&self,raw:&[u8],blocks:u32,step:u32)->RgbaImage{
+        assert!(step.is_power_of_two() && blocks*8%step==0);
+        assert_eq!(raw.len(),(blocks*blocks*11) as usize);
+        let size=blocks*8/step;let mut out=RgbaImage::new(size,size);
+        for y in 0..size{for x in 0..size{
+            let sx=x*step+step-1;let sy=y*step+step-1;
+            let i=((sy/8*blocks+sx/8)*11) as usize;let p=&raw[i..i+11];if p[5]==0{continue;}
+            let id=u16::from_le_bytes([p[0],p[1]]) as usize;let tile=id.checked_sub(1).and_then(|i|self.ordered.get(i));let shade=f32::from_le_bytes(p[6..10].try_into().unwrap());
+            let j=((sy%8)*8+sx%8) as usize;let mut rgb=[0,0,0,p[5]];
+            for ch in 0..3{let base=p[2+ch] as f32;let v=if let Some(t)=tile{let a=t.alpha[j];let tex=if p[10]!=0{base*t.tint[j]}else{t.rgba[j*4+ch] as f32};base*(1.0-a)+tex*a}else{base};rgb[ch]=(v*shade).clamp(0.0,255.0) as u8;}
+            out.put_pixel(x,y,Rgba(rgb));
+        }}out
+    }
     #[cfg(test)] pub fn empty_for_test()->Self{Self{tiles:HashMap::new(),ordered:Vec::new(),ids:HashMap::new(),source:"classic"}}
 
 }
@@ -76,6 +90,15 @@ impl Atlas {
 #[cfg(test)]
 mod cpu_0032_tests {
     use super::*;
+    #[test]
+    fn direct_scale_matches_iterative_nearest_0051(){
+        let rgba:Vec<u8>=(0..64).flat_map(|i|[i as u8*3,255-i as u8,77,(i as u8).wrapping_mul(13)]).collect();
+        let tile=PreparedTile::new(rgba);
+        let mut atlas=Atlas::empty_for_test();atlas.ordered.push(tile);
+        let mut raw=vec![0;8*8*11];for (i,p) in raw.chunks_exact_mut(11).enumerate(){p[0]=1;p[2..6].copy_from_slice(&[80,i as u8,120,255]);p[6..10].copy_from_slice(&0.9f32.to_le_bytes());p[10]=(i%2) as u8;}
+        let mut expected=atlas.render_recipes(&raw,8);
+        for step in [2,4,8,16,32,64]{let size=64/step;expected=image::imageops::resize(&expected,size,size,image::imageops::FilterType::Nearest);assert_eq!(atlas.render_recipes_scaled(&raw,8,step),expected,"step {step}");}
+    }
     #[test]
     fn native_8x8_pixels_0041(){
         assert_eq!(SIZE,8);
