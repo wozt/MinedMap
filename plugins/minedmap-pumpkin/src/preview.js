@@ -29,66 +29,63 @@ let debugOn=false,debugPress=false,debugAllowed=false;
 const DEBUG_INSET=.30;
 function insideFrame(x,y,r){return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;}
 function debugPointer(e){const p=e.touches?.[0]||e.changedTouches?.[0]||e;return Number.isFinite(p.clientX)&&Number.isFinite(p.clientY)?p:null;}
-function stopDebugGrab(){debugPress=false;const d=map.dragging?._draggable;if(d&&(motion.active||d._moving||d._moved||L.Draggable._dragging===d))d.finishDrag(true);if(motion.active)endPrediction();}
-function setPredictionDebug(value){
+function stopDebugGrab(){debugPress=false;const d=map.dragging?._draggable;if(d&&(d._moving||d._moved||L.Draggable._dragging===d))d.finishDrag(true);}
+function setRingDebug(value){
  value=Boolean(value&&debugAllowed);debugCheck.checked=value;if(debugOn===value)return;
- if(debugOn&&debugPress)stopDebugGrab();else if(motion.active)endPrediction();
+ if(debugOn&&debugPress)stopDebugGrab();
  debugOn=value;debugPress=false;const center=map.getCenter(),zoom=map.getZoom();
  document.querySelector('main').classList.toggle('prediction-debug',value);debugFrame.hidden=!value;debugHUD.hidden=!value;document.getElementById('prediction-overview').hidden=!value;
  map.invalidateSize({pan:false,animate:false});map.setView(center,zoom,{animate:false});
- terrain.syncPrediction();update();
+ terrain.syncRing();update();
 }
-debugCheck.onchange=()=>setPredictionDebug(debugCheck.checked);
+debugCheck.onchange=()=>setRingDebug(debugCheck.checked);
 function debugStart(e){if(!debugOn)return;const p=debugPointer(e);if(!p)return;if(e.type==='mousedown'&&e.button!==0)return;
  if(!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){debugPress=false;e.preventDefault();e.stopImmediatePropagation();return;}debugPress=true;
 }
-function debugMove(e){if(!debugOn||(!debugPress&&!motion.active))return;const p=debugPointer(e);if(p&&!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){stopDebugGrab();if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();}}
+function debugMove(e){if(!debugOn||!debugPress)return;const p=debugPointer(e);if(p&&!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){stopDebugGrab();if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();}}
 for(const type of ['mousedown','touchstart'])map.getContainer().addEventListener(type,debugStart,{capture:true,passive:false});
 for(const type of ['mousemove','touchmove','pointermove'])document.addEventListener(type,debugMove,{capture:true,passive:false});
 for(const type of ['mouseup','touchend','touchcancel','pointercancel'])document.addEventListener(type,()=>{debugPress=false;},true);
-window.addEventListener('blur',()=>{if(debugOn&&(debugPress||motion.active))stopDebugGrab();});
+window.addEventListener('blur',()=>{if(debugOn&&(debugPress))stopDebugGrab();});
 function markDebugCell(layer,item){
- const rank=layer.rank(item.c),role=['visible','margin','outer','predicted','unused'][rank];
+ const rank=layer.rank(item.c),role=['visible','margin','unused'][rank];
  const state=item.pending!==null?'loading':item.version!==null||item.fallback?'ready':'waiting';
  for(const el of [item.canvas,item.wrapper])if(el){if(!debugOn){delete el.dataset.prefetch;delete el.dataset.load;continue;}el.dataset.prefetch=role;el.dataset.load=state;el.dataset.level=String(4-item.c.z);}
  if(debugOn)scheduleDebugPaint(layer);
 }
 let debugPaintFrame=null;
-function scheduleDebugPaint(layer){if(!debugOn||debugPaintFrame!==null)return;debugPaintFrame=requestAnimationFrame(()=>{debugPaintFrame=null;if(debugOn&&terrain===layer)paintPredictionDebug(layer);});}
-function paintPredictionDebug(layer){if(!debugOn)return;
- const counts=[0,0,0,0],ready=[0,0,0,0],loading=[0,0,0,0],items=[];
+function scheduleDebugPaint(layer){if(!debugOn||debugPaintFrame!==null)return;debugPaintFrame=requestAnimationFrame(()=>{debugPaintFrame=null;if(debugOn&&terrain===layer)paintRingDebug(layer);});}
+function paintRingDebug(layer){if(!debugOn)return;
+ const counts=[0,0],ready=[0,0],loading=[0,0],items=[];
  for(const item of layer.cells.values()){
-  const r=layer.rank(item.c);if(r>=4)continue;counts[r]++;if(item.version!==null||item.fallback)ready[r]++;if(item.pending!==null)loading[r]++;items.push({item,r});
+  const r=layer.rank(item.c);if(r>=2)continue;counts[r]++;if(item.version!==null||item.fallback)ready[r]++;if(item.pending!==null)loading[r]++;items.push({item,r});
  }
- const z=layer._tileZoom,h=predictionHorizon(),[dx,dy]=lodMotion(z),levels=lodLevels(z).map(v=>4-v);
- const f=n=>Math.round(n),direction=Math.hypot(dx,dy)>0?Math.round((Math.atan2(dx,-dy)*180/Math.PI+360)%360)+'°':'—';
+ const z=layer._tileZoom,levels=[4-z,4-Math.max(NATIVE_MIN,z-2)];
  const line=(i,name)=>`${name} Z${levels[i]}: ${ready[i]}/${counts[i]} ready · ${loading[i]} loading`;
- debugHUD.textContent=`PREDICTION DEBUG\nGrab: ${motion.active?'ACTIVE':'idle'}\nSpeed X/Z: ${f(motion.vx)} / ${f(motion.vy)} px/s\nAccel X/Z: ${f(motion.ax)} / ${f(motion.ay)} px/s²\nHorizon: ${f(h*1000)} ms · latency: ${f(latencyMs)} ms\nDirection: ${direction} · offset: ${(Math.hypot(dx,dy)/TILE).toFixed(2)} Z${levels[3]} tiles\n${line(0,'Visible')}\n${line(1,'Ring 1')}\n${line(2,'Ring 2')}\n${line(3,'Predicted')}\nI/O: ${active}/8 · speculative: ${activePredicted}/2\nWhite / blue / violet / yellow`;
- // A fitted overview of actual canvases, not generated test imagery. This shows
- // even the large Z(n+3) footprints that extend outside the debug map itself.
+ debugHUD.textContent=`RING DEBUG\n${line(0,'Visible')}\n${line(1,'Ring')}\nI/O: ${active}/${IO_LIMIT} · peripheral: ${activePeripheral}/${PREFETCH_CONCURRENCY}\nWhite: visible · blue: ring`;
  const overview=document.getElementById('prediction-overview'),ctx=overview.getContext('2d');
  const w=overview.width,hg=overview.height;ctx.clearRect(0,0,w,hg);ctx.fillStyle='#252525';ctx.fillRect(0,0,w,hg);ctx.imageSmoothingEnabled=false;
  if(!items.length||!Number.isInteger(z))return;
  const footprints=items.map(({item,r})=>{const s=2**(z-item.c.z);return {item,r,x:item.c.x*s,y:item.c.y*s,s};});
  const minX=Math.min(...footprints.map(p=>p.x)),minY=Math.min(...footprints.map(p=>p.y)),maxX=Math.max(...footprints.map(p=>p.x+p.s)),maxY=Math.max(...footprints.map(p=>p.y+p.s));
  const scale=Math.min((w-16)/(maxX-minX),(hg-16)/(maxY-minY)),ox=(w-(maxX-minX)*scale)/2,oy=(hg-(maxY-minY)*scale)/2;
- const colors=['#fff','#60a5fa','#c084fc','#facc15'];
+ const colors=['#fff','#60a5fa'];
  footprints.sort((a,b)=>a.item.c.z-b.item.c.z||b.r-a.r);
  for(const p of footprints){const x=ox+(p.x-minX)*scale,y=oy+(p.y-minY)*scale,s=p.s*scale;if(p.item.version!==null||p.item.fallback)ctx.drawImage(p.item.canvas,x,y,s,s);}
  for(const p of footprints){const x=ox+(p.x-minX)*scale,y=oy+(p.y-minY)*scale,s=p.s*scale;ctx.strokeStyle=colors[p.r];ctx.lineWidth=1.5;ctx.setLineDash(p.item.pending!==null?[4,3]:p.item.version!==null||p.item.fallback?[]:[1,3]);ctx.strokeRect(x+.5,y+.5,Math.max(0,s-1),Math.max(0,s-1));if(s>=22){ctx.fillStyle='#111c';ctx.fillRect(x+2,y+2,22,12);ctx.fillStyle=colors[p.r];ctx.font='10px monospace';ctx.fillText('Z'+(4-p.item.c.z),x+4,y+12);}}
  ctx.setLineDash([]);
- // The three geographic zone boundaries are drawn in addition to tile borders.
- const plan=lodPlan(layer.viewport(),z,dx,dy);
- for(let i=2;i>=0;i--){const r=plan.ranges[i],f=2**(z-plan.levels[i]);const x=ox+(r.min.x*f-minX)*scale,y=oy+(r.min.y*f-minY)*scale;ctx.strokeStyle=colors[i];ctx.lineWidth=2;ctx.strokeRect(x,y,(r.max.x-r.min.x+1)*f*scale,(r.max.y-r.min.y+1)*f*scale);}
+ // The two geographic zone boundaries are drawn in addition to tile borders.
+ const plan=lodPlan(layer.viewport(),z);
+ for(let i=1;i>=0;i--){const r=plan.ranges[i],f=2**(z-plan.levels[i]);const x=ox+(r.min.x*f-minX)*scale,y=oy+(r.min.y*f-minY)*scale;ctx.strokeStyle=colors[i];ctx.lineWidth=2;ctx.strokeRect(x,y,(r.max.x-r.min.x+1)*f*scale,(r.max.y-r.min.y+1)*f*scale);}
 }
 
 function applyInterface(v){if(!v)return;
- debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setPredictionDebug(false);
+ debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setRingDebug(false);
  enabledDimensions=v.show_dimensions.map(Boolean);const any=enabledDimensions.some(Boolean);
  for(const b of document.querySelectorAll('[data-dim]'))b.hidden=!enabledDimensions[dimensionIds.indexOf(b.dataset.dim)];
  document.getElementById('no-dimensions').hidden=any;
  if(any&&!enabledDimensions[dimensionIds.indexOf(dim)])select(dimensionIds[enabledDimensions.indexOf(true)]);
- if(!any){endPrediction();for(const item of terrain.cells.values())cancel(item);}
+ if(!any){for(const item of terrain.cells.values())cancel(item);}
  if(statsDefault!==v.show_stats){statsDefault=v.show_stats;statsOverride=null;}showStats(statsOverride??statsDefault);
  document.getElementById('coords').hidden=!v.show_coordinates;document.getElementById('biome').hidden=!v.show_biome;
  drawer.style.setProperty('--panel-opacity',String(v.panel_opacity/100));
@@ -115,104 +112,35 @@ async function z1Bitmap(url,signal){await initZ1();const response=await fetch(ur
 async function composeLevel(parsed,signal){const factor=1<<(parsed.level-1);const canvas=(typeof OffscreenCanvas!=='undefined')?new OffscreenCanvas(512,512):Object.assign(document.createElement('canvas'),{width:512,height:512});canvas.width=512;canvas.height=512;const ctx=canvas.getContext('2d',{alpha:true});ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,512,512);const childSize=512/factor;for(let dz=0;dz<factor;dz++)for(let dx=0;dx<factor;dx++){const cx=parsed.x*factor+dx,cz=parsed.z*factor+dz;const child=`/zoom-tile/${parsed.dim}/1/${cx}/${cz}/blocks.bin`;if(signal.aborted)throw Error("obsolete");try{const bmp=await z1Bitmap(child,signal);try{ctx.drawImage(bmp,dx*childSize,dz*childSize,childSize,childSize);}finally{bmp.close();}}catch(e){if(signal.aborted||e.message!=="404")throw e;}}if(signal.aborted)throw Error('obsolete');const out=await createImageBitmap(canvas);return out;}
 async function browserBitmap(url,signal){const parsed=parseTile(url);if(!parsed)throw Error('unparsed tile');if(parsed.level===1&&parsed.kind==='blocks.bin')return z1Bitmap(url,signal);if(parsed.level===2&&parsed.kind==='map.webp')return composeLevel(parsed,signal);const response=await fetch(url,{signal,cache:'no-store'});if(!response.ok)throw Error(response.status);return createImageBitmap(await response.blob());}
 
-// 0055: native-pixel vector prediction. Only a genuine Leaflet drag activates it.
-const PREFETCH_MAX_TILES=3,PREFETCH_MAX_CELLS=24,PREFETCH_CONCURRENCY=2;
-let motion={active:false,z:null,last:null,at:0,vx:0,vy:0,ax:0,ay:0},latencyMs=400;
-function predictOffset(vx,vy,ax,ay,h){
- const speed=Math.hypot(vx,vy);if(speed<8)return [0,0];
- const an=Math.hypot(ax,ay),amax=TILE*12;if(an>amax){ax*=amax/an;ay*=amax/an;}
- let dx=vx*h+.5*ax*h*h,dy=vy*h+.5*ay*h*h;
- if(dx*vx+dy*vy<=0){dx=vx*h;dy=vy*h;}
- const n=Math.hypot(dx,dy);if(!n)return [0,0];
- const distance=Math.min(PREFETCH_MAX_TILES*TILE,Math.max(TILE,n));return [dx*distance/n,dy*distance/n];
-}
-function predictedCells(range,dx,dy){
- if(!dx&&!dy)return [];
- const limit=PREFETCH_MAX_TILES*TILE,n=Math.hypot(dx,dy);if(n>limit){dx*=limit/n;dy*=limit/n;}
- const min=range.min,max=range.max,found=new Map(),steps=Math.max(1,Math.ceil(Math.hypot(dx,dy)/TILE*2));
- for(let i=1;i<=steps;i++){
-  const sx=dx*i/(steps*TILE),sy=dy*i/(steps*TILE);
-  for(let y=min.y+Math.floor(sy);y<=max.y+Math.ceil(sy);y++)for(let x=min.x+Math.floor(sx);x<=max.x+Math.ceil(sx);x++){
-   if(x>=min.x&&x<=max.x&&y>=min.y&&y<=max.y)continue;
-   const k=x+'/'+y;if(!found.has(k))found.set(k,{x,y,step:i,dist:Math.hypot(Math.max(min.x-x,0,x-max.x),Math.max(min.y-y,0,y-max.y))});
-  }
- }
- return [...found.values()].sort((a,b)=>a.step-b.step||a.dist-b.dist||a.y-b.y||a.x-b.x).slice(0,PREFETCH_MAX_CELLS);
-}
-
+// 0058: a single static ring, in its own physical tile coordinates.
+const IO_LIMIT=16,PREFETCH_CONCURRENCY=4;
 function containsCell(range,c){return c.x>=range.min.x&&c.x<=range.max.x&&c.y>=range.min.y&&c.y<=range.max.y;}
 function expandRange(range,n){return {min:{x:range.min.x-n,y:range.min.y-n},max:{x:range.max.x+n,y:range.max.y+n}};}
 function shrinkPixelRange(range,inset){const x=(range.max.x-range.min.x)*inset,y=(range.max.y-range.min.y)*inset;return {min:{x:range.min.x+x,y:range.min.y+y},max:{x:range.max.x-x,y:range.max.y-y}};}
-function warmCells(range){const outer=expandRange(range,1),out=[];for(let y=outer.min.y;y<=outer.max.y;y++)for(let x=outer.min.x;x<=outer.max.x;x++)if(!containsCell(range,{x,y}))out.push({x,y});return out;}
-function predictionHorizon(){return Math.min(.9,Math.max(.25,(latencyMs+100)/1000));}
-
-
-// 0057: all ranges use inclusive tile coordinates at their own physical zoom.
 function lodKey(c){return `${c.z}/${c.x}/${c.y}`;}
-function projectRange(r,fromZ,toZ){
- const f=2**(fromZ-toZ);
- return {min:{x:Math.floor(r.min.x/f),y:Math.floor(r.min.y/f)},max:{x:Math.ceil((r.max.x+1)/f)-1,y:Math.ceil((r.max.y+1)/f)-1}};
-}
-function coversCell(inner,innerZ,c){
- const f=2**(innerZ-c.z);
- return c.x*f>=inner.min.x&&c.y*f>=inner.min.y&&(c.x+1)*f<=inner.max.x+1&&(c.y+1)*f<=inner.max.y+1;
-}
-function lodLevels(z){return [z,Math.max(NATIVE_MIN,z-1),Math.max(NATIVE_MIN,z-2),Math.max(NATIVE_MIN,z-3)];}
-function lodPlan(range,z,dx=0,dy=0){
- const [,z1,z2,z3]=lodLevels(z),r1=expandRange(projectRange(range,z,z1),1),r2=expandRange(projectRange(r1,z1,z2),1),r3=projectRange(r2,z2,z3);
- const cells=new Map();
- const add=(c,rank)=>{if(c.z===z&&containsCell(range,c))return;const key=lodKey(c);if(!cells.has(key))cells.set(key,{...c,rank});};
- const ring=(outer,outerZ,inner,innerZ,rank)=>{
-  for(let y=outer.min.y;y<=outer.max.y;y++)for(let x=outer.min.x;x<=outer.max.x;x++){
-   const c={x,y,z:outerZ};if(!coversCell(inner,innerZ,c))add(c,rank);
-  }
- };
- ring(r1,z1,range,z,1);ring(r2,z2,r1,z1,2);
- if(dx||dy){
-  // Include coarse boundary parents that extend past ring 2 in the direction
-  // of motion. Then add the swept exterior, never farther than three Z(n+3) tiles.
-  const f=2**(z2-z3),edge=[];
-  for(let y=r3.min.y;y<=r3.max.y;y++)for(let x=r3.min.x;x<=r3.max.x;x++){
-   const c={x,y,z:z3};if(coversCell(r2,z2,c))continue;
-   if((dx>0&&(x+1)*f>r2.max.x+1)||(dx<0&&x*f<r2.min.x)||(dy>0&&(y+1)*f>r2.max.y+1)||(dy<0&&y*f<r2.min.y))edge.push(c);
-  }
-  let n=0;
-  for(const p of [...edge,...predictedCells(r3,dx,dy)]){
-   const c={x:p.x,y:p.y,z:z3},k=lodKey(c);if(cells.has(k)||coversCell(r2,z2,c))continue;
-   add(c,3);if(++n>=PREFETCH_MAX_CELLS)break;
-  }
+function projectRange(r,fromZ,toZ){const f=2**(fromZ-toZ);return {min:{x:Math.floor(r.min.x/f),y:Math.floor(r.min.y/f)},max:{x:Math.ceil((r.max.x+1)/f)-1,y:Math.ceil((r.max.y+1)/f)-1}};}
+function coversCell(inner,innerZ,c){const f=2**(innerZ-c.z);return c.x*f>=inner.min.x&&c.y*f>=inner.min.y&&(c.x+1)*f<=inner.max.x+1&&(c.y+1)*f<=inner.max.y+1;}
+function lodPlan(range,z){
+ const coarse=Math.max(NATIVE_MIN,z-2),outer=expandRange(projectRange(range,z,coarse),1),cells=new Map();
+ for(let y=outer.min.y;y<=outer.max.y;y++)for(let x=outer.min.x;x<=outer.max.x;x++){
+  const c={x,y,z:coarse,rank:1};if(!coversCell(range,z,c))cells.set(lodKey(c),c);
  }
- return {cells,levels:[z,z1,z2,z3],ranges:[range,r1,r2,r3]};
+ return {cells,levels:[z,coarse],ranges:[range,outer]};
 }
-function lodMotion(z){const pz=lodLevels(z)[3],f=2**(z-pz);return motion.active&&motion.z===z?predictOffset(motion.vx/f,motion.vy/f,motion.ax/f,motion.ay/f,predictionHorizon()):[0,0];}
 
-function beginPrediction(){if(debugOn&&!debugPress)return;const z=terrain._tileZoom;motion={active:Number.isInteger(z),z,last:map.project(map.getCenter(),z),at:performance.now(),vx:0,vy:0,ax:0,ay:0};}
-function samplePrediction(){
- if(!motion.active||motion.z!==terrain._tileZoom)return;
- const now=performance.now(),dt=(now-motion.at)/1000;if(dt<.05)return;
- const p=map.project(map.getCenter(),motion.z),vx=(p.x-motion.last.x)/dt,vy=(p.y-motion.last.y)/dt;
- if(dt>.5){motion.vx=0;motion.vy=0;motion.ax=0;motion.ay=0;}
- const reversal=motion.vx*vx+motion.vy*vy<0;
- const nx=reversal?vx:.55*vx+.45*motion.vx,ny=reversal?vy:.55*vy+.45*motion.vy;
- motion.ax=reversal?0:.3*(nx-motion.vx)/dt+.7*motion.ax;motion.ay=reversal?0:.3*(ny-motion.vy)/dt+.7*motion.ay;
- motion.vx=nx;motion.vy=ny;motion.last=p;motion.at=now;terrain.syncPrediction();
-}
-function endPrediction(){motion.active=false;debugPress=false;motion.vx=motion.vy=motion.ax=motion.ay=0;terrain.syncPrediction();}
-
-// 0056: one shared queue. Visible > permanent one-tile ring > grab prediction.
-// Both offscreen classes share the two speculative slots; at most eight I/O jobs.
-const jobs=[];let active=0,activePredicted=0;
+// 0058: visible first, then the single coarse ring; 16 total and 4 peripheral I/O slots.
+const jobs=[];let active=0,activePeripheral=0;
 function pump(){
- for(let i=jobs.length-1;i>=0;i--)if(jobs[i].signal.aborted||jobs[i].priority()>3){const [j]=jobs.splice(i,1);j.reject(Error('obsolete'));}
- while(active<8&&jobs.length){
-  let i=jobs.findIndex(j=>j.priority()===0);if(i<0){if(activePredicted>=PREFETCH_CONCURRENCY)return;i=jobs.findIndex(j=>j.priority()===1);if(i<0)i=jobs.findIndex(j=>j.priority()===2);if(i<0)i=jobs.findIndex(j=>j.priority()===3);if(i<0)return;}
-  const [j]=jobs.splice(i,1),pred=j.priority()>0;active++;if(pred)activePredicted++;
-  const controller=new AbortController(),abort=()=>controller.abort(),start=performance.now();
-  j.signal.addEventListener('abort',abort,{once:true});const timer=setTimeout(abort,20000);
+ for(let i=jobs.length-1;i>=0;i--)if(jobs[i].signal.aborted||jobs[i].priority()>1){const [j]=jobs.splice(i,1);j.reject(Error('obsolete'));}
+ while(active<IO_LIMIT&&jobs.length){
+  let i=jobs.findIndex(j=>j.priority()===0);if(i<0){if(activePeripheral>=PREFETCH_CONCURRENCY)return;i=jobs.findIndex(j=>j.priority()===1);if(i<0)return;}
+  const [j]=jobs.splice(i,1),pred=j.priority()>0;active++;if(pred)activePeripheral++;
+  const controller=new AbortController(),abort=()=>controller.abort();
+  j.signal.addEventListener('abort',abort,{once:true});if(j.signal.aborted)abort();const timer=setTimeout(abort,20000);
   Promise.resolve().then(()=>j.run(controller.signal)).then(result=>{
    if(controller.signal.aborted){result?.close?.();j.reject(Error('obsolete'));return;}
-   latencyMs=.85*latencyMs+.15*Math.min(2000,performance.now()-start);j.resolve(result);
-  },j.reject).finally(()=>{clearTimeout(timer);j.signal.removeEventListener('abort',abort);active--;if(pred)activePredicted--;pump();});
+   j.resolve(result);
+  },j.reject).finally(()=>{clearTimeout(timer);j.signal.removeEventListener('abort',abort);active--;if(pred)activePeripheral--;pump();});
  }
 }
 function queueIO(run,signal,priority){return new Promise((resolve,reject)=>{jobs.push({run,signal,priority,resolve,reject});pump();});}
@@ -220,9 +148,6 @@ function fetchTile(url,signal,priority){return queueIO(s=>browserBitmap(url,s),s
 function fetchChildren(url,signal,priority){return queueIO(async s=>{const r=await fetch(url,{signal:s,cache:'no-store'});if(!r.ok)throw Error(r.status);return (await r.json()).children;},signal,priority);}
 function cancel(item){item.controller?.abort();item.controller=null;item.pending=null;}
 function clearCell(item){cancel(item);item.canvas.getContext('2d').clearRect(0,0,TILE,TILE);item.version=null;item.fallback=false;item.fallbackKey=null;item.nativeVersion=null;item.rootOpaque=false;item.provisional=false;item.nativeOnly=false;item.seedSignature=null;item.lit=null;item.paintId++;}
-let refillTimer=null;
-function schedulePrefetchRefill(){if(refillTimer!==null)return;refillTimer=setTimeout(()=>{refillTimer=null;update();},100);}
-
 // 0055: breadth-first sparse recursion. A published tile is not a full mask.
 function fallbackRect(level,c,childLevel,x,z){const factor=2**(level-childLevel),side=TILE/factor;return [(x-c.x*factor)*side,(z-c.y*factor)*side,side,side];}
 function hasAlphaHole(data){for(let i=3;i<data.length;i+=4)if(data[i]===0)return true;return false;}
@@ -243,7 +168,7 @@ function requestCell(layer,item,d,lit,revision,subtree){
  if(item.rootOpaque&&item.nativeVersion===nativeVersion){item.version=version;return;}
  const controller=new AbortController(),signal=controller.signal;item.controller=controller;item.pending=version;
  const valid=()=>!signal.aborted&&terrain===layer&&dim===d&&light.checked===lit&&layer.cells.get(layer.key(c))===item&&item.controller===controller&&layer.isWanted(c);
- const priority=()=>!valid()?4:layer.isVisible(c)?0:layer.rank(c);
+ const priority=()=>!valid()?2:layer.isVisible(c)?0:layer.rank(c);
  (async()=>{let scratch=null,source=null,deferredChildren=false;try{
   scratch=document.createElement('canvas');scratch.width=scratch.height=TILE;
   const ctx=scratch.getContext('2d',{willReadFrequently:true});ctx.imageSmoothingEnabled=false;
@@ -254,8 +179,8 @@ function requestCell(layer,item,d,lit,revision,subtree){
    children:([l,x,z])=>{if(!layer.isVisible(c)){deferredChildren=true;return Promise.resolve([]);}return fetchChildren(`/zoom-fallback/${d}/${l}/${x}/${z}/children.json`,signal,priority);},
    draw:async n=>{const [l,x,z,rev]=n,base=`/zoom-tile/${d}/${l}/${x}/${z}`,r=rect(n);let a=null,b=null;
     try{
-     a=await fetchTile(`${base}/${l===1?'blocks.bin':'map.webp'}?v=0057-${rev}`,signal,priority);
-     if(lit)b=await fetchTile(`${base}/light.webp?v=0057-${rev}`,signal,priority);
+     a=await fetchTile(`${base}/${l===1?'blocks.bin':'map.webp'}?v=0058-${rev}`,signal,priority);
+     if(lit)b=await fetchTile(`${base}/light.webp?v=0058-${rev}`,signal,priority);
      if(!valid())throw Error('obsolete');let img=a;
      // A light overlay may not turn a missing terrain pixel into opaque coverage.
      if(b){const sc=source.getContext('2d');sc.imageSmoothingEnabled=false;sc.globalCompositeOperation='source-over';sc.globalAlpha=1;sc.clearRect(0,0,TILE,TILE);sc.drawImage(a,0,0,TILE,TILE);sc.globalCompositeOperation='source-atop';sc.globalAlpha=.75;sc.drawImage(b,0,0,TILE,TILE);sc.globalAlpha=1;sc.globalCompositeOperation='source-over';img=source;}
@@ -265,7 +190,7 @@ function requestCell(layer,item,d,lit,revision,subtree){
     }finally{a?.close();b?.close();}
    }
   });
-  if(valid()&&result.complete){const dest=canvas.getContext('2d');if(!item.provisional||result.rootOpaque)dest.clearRect(0,0,TILE,TILE);dest.drawImage(scratch,0,0);item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;item.provisional=item.provisional&&!result.rootOpaque;item.nativeOnly=deferredChildren;item.lit=lit;item.paintId++;if(!layer.isVisible(c))schedulePrefetchRefill();}
+  if(valid()&&result.complete){const dest=canvas.getContext('2d');if(!item.provisional||result.rootOpaque)dest.clearRect(0,0,TILE,TILE);dest.drawImage(scratch,0,0);item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;item.provisional=item.provisional&&!result.rootOpaque;item.nativeOnly=deferredChildren;item.lit=lit;item.paintId++;}
  }catch(e){}finally{if(scratch){scratch.width=0;scratch.height=0;}if(source){source.width=0;source.height=0;}if(item.controller===controller){item.pending=null;item.controller=null;markDebugCell(layer,item);}}})();
 }
 const dimensionCounts=new Map();
@@ -285,8 +210,8 @@ const Terrain=L.GridLayer.extend({
  key(c){return lodKey(c);},
  viewport(){const bounds=this._getTiledPixelBounds(map.getCenter());if(!debugOn)return this._pxBoundsToTileRange(bounds);const r=shrinkPixelRange(bounds,DEBUG_INSET);return this._pxBoundsToTileRange(L.bounds(L.point(r.min.x,r.min.y),L.point(r.max.x,r.max.y)));},
  isVisible(c){return c.z===this._tileZoom&&containsCell(this.viewport(),c);},
- rank(c){if(this.disposing||!enabledDimensions.some(Boolean))return 4;if(this.isVisible(c))return 0;return this.lodWanted.get(this.key(c))?.rank??4;},
- isWanted(c){return this.rank(c)<4;},
+ rank(c){if(this.disposing||!enabledDimensions.some(Boolean))return 2;if(this.isVisible(c))return 0;return this.lodWanted.get(this.key(c))?.rank??2;},
+ isWanted(c){return this.rank(c)<2;},
  // Coarse canvases live in a real, noninteractive pane below Leaflet's native tile pane.
  // Their geographic footprint, including negative coords and fractional zooms, is exact.
  positionCell(item){
@@ -308,16 +233,16 @@ const Terrain=L.GridLayer.extend({
  },
  makeCell(c,attached){const canvas=document.createElement('canvas');canvas.width=canvas.height=TILE;canvas.style.imageRendering='pixelated';const fallback=attached&&paintTransition(this.transition||[],c,canvas);const item={canvas,c,attached,wrapper:null,version:null,nativeVersion:null,rootOpaque:false,pending:null,controller:null,fallback,fallbackKey:null,provisional:false,nativeOnly:false,seedSignature:null,paintId:0,lit:fallback?light.checked:null};this.cells.set(this.key(c),item);if(attached)this.seedCell(item);return item;},
  createTile(c){const old=this.cells.get(this.key(c));if(old&&!old.attached){old.wrapper?.remove();old.wrapper=null;old.attached=true;old.c=c;this.seedCell(old);return old.canvas;}if(old)this.releaseCell(old);return this.makeCell(c,true).canvas;},
- syncPrediction(){
+ syncRing(){
   const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;
-  const [dx,dy]=lodMotion(z),view=this.viewport(),plan=lodPlan(view,z,dx,dy),enabled=enabledDimensions.some(Boolean);this.lodWanted=enabled?plan.cells:new Map();
+  const view=this.viewport(),plan=lodPlan(view,z),enabled=enabledDimensions.some(Boolean);this.lodWanted=enabled?plan.cells:new Map();
   // Leaflet's grid update can lag behind drag events. Create the newly visible
   // native cells first, so an outgoing coarse tile is not discarded before its
   // pixels have been handed off. Leaflet subsequently attaches the same canvas.
   if(enabled)for(let y=view.min.y;y<=view.max.y;y++)for(let x=view.min.x;x<=view.max.x;x++){
    const c=L.extend(L.point(x,y),{z});if(!this.cells.has(this.key(c)))this.makeCell(c,false);
   }
-  // Seed the visible target before retiring previous coarse/predicted sources.
+  // Seed the visible target before retiring previous coarse sources.
   // They may no longer be in the new plan, but their pixels are already useful.
   if(enabled)for(const item of this.cells.values())if(this.isVisible(item.c))this.seedCell(item);
   for(const c of this.lodWanted.values())if(!this.cells.has(this.key(c)))this.makeCell(L.extend(L.point(c.x,c.y),{z:c.z}),false);
@@ -329,7 +254,7 @@ const Terrain=L.GridLayer.extend({
   pump();scheduleDebugPaint(this);
  },
  async refresh(dimension){
-  const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;this.syncPrediction();
+  const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;this.syncRing();
   const groups=new Map();for(const item of this.cells.values())if(this.isWanted(item.c)){const l=item.c.z;if(!groups.has(l))groups.set(l,[]);groups.get(l).push(item);}
   // Separate index requests for each physical level. Start native work before
   // waiting on any lower-resolution metadata. All bitmap I/O shares the same cap.
@@ -354,7 +279,7 @@ const Terrain=L.GridLayer.extend({
 function newLayer(){return new Terrain({tileSize:TILE,maxNativeZoom:NATIVE_MAX,minNativeZoom:NATIVE_MIN,minZoom:NATIVE_MIN,maxZoom:DISPLAY_MAX,keepBuffer:0,updateWhenIdle:false,updateInterval:100,updateWhenZooming:true,noWrap:true}).addTo(map);}
 let terrain=newLayer();
 function center(){const d=latest?.dimensions?.find(d=>d.id===dim);if(d?.center){map.setView([-d.center[1]*16-8,d.center[0]*16+8],0,{animate:false});return true;}return false;}
-function select(next){if(dim===next||!enabledDimensions[dimensionIds.indexOf(next)])return;endPrediction();views.set(dim,[map.getCenter(),map.getZoom()]);for(const item of terrain.cells.values())cancel(item);dim=next;map.removeLayer(terrain);terrain=newLayer();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],0);initial=!old&&!latest?.dimensions?.find(d=>d.id===dim)?.center;lastHover='';hover=null;document.getElementById('biome').textContent='Biome: —';document.getElementById('footer-dim').textContent=dim;updatePlayers(latest?.players||[]);update();}
+function select(next){if(dim===next||!enabledDimensions[dimensionIds.indexOf(next)])return;views.set(dim,[map.getCenter(),map.getZoom()]);for(const item of terrain.cells.values())cancel(item);dim=next;map.removeLayer(terrain);terrain=newLayer();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],0);initial=!old&&!latest?.dimensions?.find(d=>d.id===dim)?.center;lastHover='';hover=null;document.getElementById('biome').textContent='Biome: —';document.getElementById('footer-dim').textContent=dim;updatePlayers(latest?.players||[]);update();}
 document.querySelectorAll('[data-dim]').forEach(b=>b.onclick=()=>select(b.dataset.dim));document.getElementById('center').onclick=()=>center();
 function face(skin){const c=document.createElement('canvas');c.width=c.height=8;c.className='player-head';const ctx=c.getContext('2d');ctx.fillStyle='#be906b';ctx.fillRect(0,0,8,8);ctx.fillStyle='#523923';ctx.fillRect(0,0,8,2);ctx.fillStyle='#fff';ctx.fillRect(1,4,2,1);ctx.fillRect(5,4,2,1);ctx.fillStyle='#38507b';ctx.fillRect(2,4,1,1);ctx.fillRect(5,4,1,1);ctx.fillStyle='#784b39';ctx.fillRect(3,6,2,1);if(typeof skin==='string'&&/^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]{32,64}$/i.test(skin)){const img=new Image();img.referrerPolicy='no-referrer';img.onload=()=>{if(img.naturalWidth<64||img.naturalHeight<32)return;const s=img.naturalWidth/64;ctx.clearRect(0,0,8,8);ctx.imageSmoothingEnabled=false;ctx.drawImage(img,8*s,8*s,8*s,8*s,0,0,8,8);ctx.drawImage(img,40*s,8*s,8*s,8*s,0,0,8,8);};img.src=skin;}return c;}
 function playerIcon(p){const box=document.createElement('div');box.className='player-marker';box.append(face(p.skin));const label=document.createElement('span');label.textContent=p.name;box.append(label);return L.divIcon({html:box,className:'player-icon',iconSize:[24,24],iconAnchor:[12,12]});}
@@ -363,8 +288,8 @@ function updatePlayers(players){const wanted=new Set();for(const p of players){i
 map.on('mousemove',e=>{const x=Math.floor(e.latlng.lng),z=Math.floor(-e.latlng.lat);hover={x,z,dim};document.getElementById('coords').textContent=`X: ${x} Z: ${z}`;});
 map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').textContent='Biome: —';});
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{const next=await json('/status.json');if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0057')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;}finally{busy=false;if(needsUpdate){needsUpdate=false;queueMicrotask(update);}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{const next=await json('/status.json');if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0058')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;}finally{busy=false;if(needsUpdate){needsUpdate=false;queueMicrotask(update);}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
-map.on('dragstart',beginPrediction);map.on('drag',samplePrediction);map.on('dragend zoomstart',endPrediction);
+map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;update();},100);});
 map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}update();});light.onchange=()=>{for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
