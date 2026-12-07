@@ -55,6 +55,8 @@ jobs:
         run: node tools/test_minedmap_transition_0064.js
       - name: World border geometry regression
         run: node tools/test_minedmap_border_0065.js
+      - name: Test independent browser centers (0066)
+        run: node tools/test_minedmap_center_0066.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

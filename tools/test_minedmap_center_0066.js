@@ -1,0 +1,18 @@
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const src=fs.readFileSync('plugins/minedmap-pumpkin/src/preview.js','utf8');
+const start=src.indexOf('function configuredView('),end=src.indexOf('function center()',start);
+assert.ok(start>=0&&end>start);
+const view=vm.runInNewContext(src.slice(start,end)+'\nconfiguredView');
+const plain=v=>JSON.parse(JSON.stringify(v));
+const cfg={map_centers:[[-100,200],[300,-400],[500,600]],map_zooms:[4,9,0]};
+assert.deepEqual(plain(view(cfg,'overworld')),{center:[-200,-100],zoom:0});
+assert.deepEqual(plain(view(cfg,'the_nether')),{center:[400,300],zoom:-5});
+assert.deepEqual(plain(view(cfg,'the_end')),{center:[-600,500],zoom:4});
+assert.deepEqual(plain(view({},'the_nether')),{center:[0,0],zoom:0});
+assert.deepEqual(plain(view({map_centers:[[Infinity,0]],map_zooms:[10]},'overworld')),{center:[0,0],zoom:0});
+assert.ok(src.includes('if(old)map.setView(...old);else if(!center())'));
+assert.ok(src.includes('if(initial&&center())initial=false;'));
+assert.ok(!src.includes('d.center[1]*16'));
+console.log('0066: independent browser views, defaults, bounds and session retention guards passed');
