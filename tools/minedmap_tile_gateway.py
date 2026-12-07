@@ -18,6 +18,14 @@ def read_tile(root, path):
     if max(abs(x),abs(z)) > 468751//(2**(level-1))+1: return None
     p = root / dim / f'z{level}' / f'{x}_{z}{".light" if kind=="light" else ""}.webp'
     try:
+        if level == 1:
+            work = root / dim / 'work' / 'z1'
+            stamp = work / f'{x}_{z}.stamp'
+            if not stamp.resolve().is_relative_to(root): return None
+            if stamp.is_file():
+                revision = stamp.read_bytes()
+                if len(revision) != 8: return None
+                p = work / f'{x}_{z}.{revision.hex()}.{kind}.webp'
         if not p.resolve().is_relative_to(root): return None
         with p.open('rb') as f: body=f.read(MAX_BYTES+1)
     except OSError: return None

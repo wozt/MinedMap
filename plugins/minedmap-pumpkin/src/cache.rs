@@ -64,11 +64,12 @@ impl Published{
     fn meta(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.meta",k.stem()))}
     fn base_image(&self,k:TileKey,rev:u64,light:bool)->PathBuf{self.work(k).join(format!("{}.{}.{}.webp",k.stem(),hex(rev),if light{"light"}else{"map"}))}
     fn public_image(&self,k:TileKey,light:bool)->PathBuf{self.dir(k).join(format!("{}{}.webp",k.stem(),if light{".light"}else{""}))}
-    fn fragment(&self,k:TileKey,light:bool)->PathBuf{self.work(k).join(format!("{}.reduced.{}.webp",k.stem(),if light{"light"}else{"map"}))}
+    // 0045: Z1 is published directly from its durable, revisioned base.
+    fn published_image(&self,k:TileKey,rev:u64,light:bool)->PathBuf{if k.level==1{self.base_image(k,rev,light)}else{self.public_image(k,light)}}
     fn stamp(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.stamp",k.stem()))}
     fn dirty(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.dirty",k.stem()))}
-    fn has_files(&self,k:TileKey)->bool{self.public_image(k,false).is_file()&&self.public_image(k,true).is_file()&&self.fragment(k,false).is_file()&&self.fragment(k,true).is_file()}
-    pub fn image(&self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{let k=TileKey{dim,level,x,z};if !k.valid()||!self.versions.contains_key(&k){return None;}let b=read_limited(&self.public_image(k,light),MAX_IMAGE).ok()?;is_webp(&b).then_some(b)}
+    fn has_files(&self,k:TileKey,rev:u64)->bool{self.published_image(k,rev,false).is_file()&&self.published_image(k,rev,true).is_file()}
+    pub fn image(&self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{let k=TileKey{dim,level,x,z};if !k.valid(){return None;}let rev=*self.versions.get(&k)?;let b=read_limited(&self.published_image(k,rev,light),MAX_IMAGE).ok()?;is_webp(&b).then_some(b)}
     pub fn index(&self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->Value{
         let lo=TileKey{dim,level,x:x0,z:z0};let hi=TileKey{dim,level,x:x1,z:z1};if !lo.valid()||!hi.valid()||x0>x1||z0>z1||i64::from(x1-x0+1)*i64::from(z1-z0+1)>1024{return json!({"tiles":[],"pending":0,"limited":true});}
         let mut tiles=Vec::new();let mut absent=Vec::new();for z in z0..=z1{for x in x0..=x1{let k=TileKey{dim,level,x,z};if let Some(v)=self.versions.get(&k){tiles.push(json!([x,z,hex(*v)]));}else{absent.push([x,z]);}}}json!({"tiles":tiles,"absent":absent,"pending":0,"limited":false})
@@ -88,7 +89,7 @@ impl Cache{
             for e in fs::read_dir(&dir).map_err(err)?{let e=e.map_err(err)?;if !e.file_type().map_err(err)?.is_file(){continue;}let name=e.file_name();let Some(name)=name.to_str()else{continue;};let Some((stem,ext))=name.rsplit_once('.')else{continue;};let Some((x,z))=parse_stem(stem)else{continue;};let k=TileKey{dim,level,x,z};if !k.valid(){continue;}
                 match ext{
                     "meta" if level==1=>{let info=read_header(&e.path())?;if !c.published.base_image(k,info.revision,false).is_file()||!c.published.base_image(k,info.revision,true).is_file(){return Err(format!("Missing lossless base {}",e.path().display()));}c.published.bases.insert(k,info);let n=info.mask.count_ones() as usize;c.counts[dim]+=n;*c.regions[dim].entry((x.div_euclid(8),z.div_euclid(8))).or_default()+=n;},
-                    "stamp"=>{let b=read_limited(&e.path(),8)?;if let Ok(a)=<[u8;8]>::try_from(b){if c.published.has_files(k){c.published.versions.insert(k,u64::from_be_bytes(a));}}},
+                    "stamp"=>{let b=read_limited(&e.path(),8)?;if let Ok(a)=<[u8;8]>::try_from(b){let rev=u64::from_be_bytes(a);if c.published.has_files(k,rev){c.published.versions.insert(k,rev);}}},
                     "dirty"=>{c.dirty.insert(k);},_=>{}
                 }
             }
@@ -126,26 +127,29 @@ impl Cache{
             atomic(&self.published.base_image(k,rev,false),&a)?;atomic(&self.published.base_image(k,rev,true),&b)?;
             let mut meta=b"MMB5".to_vec();meta.extend_from_slice(&p.mask.to_be_bytes());meta.extend_from_slice(&rev.to_be_bytes());meta.extend_from_slice(&grid);atomic(&self.published.meta(k),&meta)?;
             self.published.bases.insert(k,BaseInfo{mask:p.mask,revision:rev});let n=p.mask.count_ones() as usize-old.map_or(0,|v|v.mask.count_ones() as usize);self.counts[k.dim]+=n;*self.regions[k.dim].entry((k.x.div_euclid(8),k.z.div_euclid(8))).or_default()+=n;
-            if let Some(old)=old{if old.revision!=rev{for light in [false,true]{let _=fs::remove_file(self.published.base_image(k,old.revision,light));}}}
             self.base_commits=self.base_commits.saturating_add(1);
-            self.publish(k,rev,&p.map,&p.light,Some((&a,&b)))?;self.finish_dirty(k)?;Ok(())})();
+            self.publish_base(k,rev)?;
+            if let Some(old)=old{if old.revision!=rev{for light in [false,true]{let _=fs::remove_file(self.published.base_image(k,old.revision,light));}}}
+            self.finish_dirty(k)?;Ok(())})();
         if result.is_ok(){p.dirty=false;}self.pending=Some(p);result
     }
-    fn publish(&mut self,k:TileKey,rev:u64,map:&RgbaImage,light:&RgbaImage,encoded_base:Option<(&[u8],&[u8])>)->Result<(),String>{
-        // The durable base already contains both exact lossless encodings.
-        // Reuse them rather than encoding the same 512x512 images twice.
-        let owned_map;let owned_light;
-        let (a,b)=if let Some(bytes)=encoded_base{bytes}else{owned_map=lossless(map)?;owned_light=lossless(light)?;(owned_map.as_slice(),owned_light.as_slice())};
-        let ra=lossless(&reduce(map))?;let rb=lossless(&reduce(light))?;
-        atomic(&self.published.fragment(k,false),&ra)?;atomic(&self.published.fragment(k,true),&rb)?;atomic(&self.published.public_image(k,false),a)?;atomic(&self.published.public_image(k,true),b)?;atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
+    fn publish_base(&mut self,k:TileKey,rev:u64)->Result<(),String>{
+        if !self.published.has_files(k,rev){return Err("Missing committed Z1 data".into());}
+        atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
+        self.published.versions.insert(k,rev);self.built+=1;Ok(())
+    }
+    fn publish_parent(&mut self,k:TileKey,rev:u64,map:&RgbaImage,light:&RgbaImage)->Result<(),String>{
+        let a=lossless(map)?;let b=lossless(light)?;
+        atomic(&self.published.public_image(k,false),&a)?;atomic(&self.published.public_image(k,true),&b)?;
+        atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
         self.published.versions.insert(k,rev);self.built+=1;Ok(())
     }
     fn build(&mut self,k:TileKey)->Result<bool,String>{
-        if k.level==1{let Some(info)=self.published.bases.get(&k).copied()else{return Ok(true);};if self.published.versions.get(&k)==Some(&info.revision)&&self.published.has_files(k){return Ok(true);}let a=load_webp(&self.published.base_image(k,info.revision,false),SIZE)?;let b=load_webp(&self.published.base_image(k,info.revision,true),SIZE)?;let encoded_map=read_limited(&self.published.base_image(k,info.revision,false),MAX_IMAGE)?;let encoded_light=read_limited(&self.published.base_image(k,info.revision,true),MAX_IMAGE)?;self.publish(k,info.revision,&a,&b,Some((&encoded_map,&encoded_light)))?;return Ok(true);}
+        if k.level==1{let Some(info)=self.published.bases.get(&k).copied()else{return Ok(true);};if self.published.versions.get(&k)==Some(&info.revision)&&self.published.has_files(k,info.revision){return Ok(true);}self.publish_base(k,info.revision)?;return Ok(true);}
         let children=k.children();if children.iter().any(|c|self.dirty.contains(c)){return Ok(false);}
         let mut sig=Vec::with_capacity(36);let mut any=false;for c in children{if let Some(rev)=self.published.versions.get(&c){sig.push(1);sig.extend_from_slice(&rev.to_be_bytes());any=true;}else{sig.push(0);sig.extend_from_slice(&0u64.to_be_bytes());}}
-        if !any{return Ok(true);}let rev=xxh64(&sig,u64::from(k.level));if self.published.versions.get(&k)==Some(&rev)&&self.published.has_files(k){return Ok(true);}
-        let mut a=RgbaImage::new(SIZE,SIZE);let mut b=RgbaImage::new(SIZE,SIZE);for (i,c) in children.into_iter().enumerate(){if !self.published.versions.contains_key(&c){continue;}let x=(i%2*256) as i64;let z=(i/2*256) as i64;imageops::replace(&mut a,&load_webp(&self.published.fragment(c,false),256)?,x,z);imageops::replace(&mut b,&load_webp(&self.published.fragment(c,true),256)?,x,z);}self.publish(k,rev,&a,&b,None)?;
+        if !any{return Ok(true);}let rev=xxh64(&sig,u64::from(k.level));if self.published.versions.get(&k)==Some(&rev)&&self.published.has_files(k,rev){return Ok(true);}
+        let mut a=RgbaImage::new(SIZE,SIZE);let mut b=RgbaImage::new(SIZE,SIZE);for (i,c) in children.into_iter().enumerate(){let Some(child_rev)=self.published.versions.get(&c).copied()else{continue;};let x=(i%2*256) as i64;let z=(i/2*256) as i64;imageops::replace(&mut a,&reduce(&load_webp(&self.published.published_image(c,child_rev,false),SIZE)?),x,z);imageops::replace(&mut b,&reduce(&load_webp(&self.published.published_image(c,child_rev,true),SIZE)?),x,z);}self.publish_parent(k,rev,&a,&b)?;
         self.parent_updates.insert(k,ParentUpdate{base_commits:self.base_commits,at:std::time::Instant::now(),mask:self.child_mask(k)});Ok(true)
     }
     fn finish_dirty(&mut self,k:TileKey)->Result<(),String>{match fs::remove_file(self.published.dirty(k)){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(err(e))}self.dirty.remove(&k);Ok(())}
@@ -187,6 +191,25 @@ impl Cache{
         }
         drop(c);fs::remove_dir_all(root).unwrap();
     }
+    #[test]fn compact_cache_0045_restart_and_legacy_duplicates(){
+        let root=temp();let key=Key{dim:0,x:0,z:0};let k=key.tile();
+        let map=RgbaImage::from_fn(128,128,|x,y|image::Rgba([x as u8,y as u8,17,255]));
+        let light=RgbaImage::new(16,16);let grid=vec!["minecraft:plains".to_owned();256];
+        let mut c=Cache::open(&root,"test",127).unwrap();c.save(key,&map,&light,&grid).unwrap();c.flush_pending().unwrap();
+        for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
+        let expected:Vec<_>=(1..=9).map(|l|c.published().image(0,l,0,0,false).unwrap()).collect();
+        // Simulate old redundant public Z1 and reduced images; neither is authoritative.
+        atomic(&c.published.public_image(k,false),&expected[0]).unwrap();
+        let stale=c.published.work(k).join("0_0.reduced.map.webp");atomic(&stale,b"obsolete").unwrap();
+        drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert!(c.dirty.is_empty());assert_eq!(c.count(0),1);
+        fs::remove_file(c.published.public_image(k,false)).unwrap();fs::remove_file(stale).unwrap();
+        for l in 1..=9{assert_eq!(c.published().image(0,l,0,0,false).unwrap(),expected[(l-1) as usize]);}
+        // Recover a missing parent using only full-size lossless children.
+        let parent=k.parent().unwrap();fs::remove_file(c.published.public_image(parent,false)).unwrap();drop(c);
+        let mut c=Cache::open(&root,"test",127).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
+        for l in 1..=9{assert_eq!(c.published().image(0,l,0,0,false).unwrap(),expected[(l-1) as usize]);}
+        drop(c);fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn negative_and_levels(){let k=Key{dim:0,x:-1,z:-5};assert_eq!((k.tile().x,k.tile().z,k.slot()),(-1,-2,15));let mut t=k.tile();for level in 1..=9{assert_eq!(t.level,level);assert!(t.valid());if level<9{t=t.parent().unwrap();}}assert!(t.parent().is_none());}
-    #[test]fn partial_progress_restart_read_only(){let root=temp();let mut c=Cache::open(&root,"test",127).unwrap();let key=Key{dim:0,x:-1,z:-1};let a=RgbaImage::from_pixel(128,128,image::Rgba([90,120,40,255]));let b=RgbaImage::new(16,16);let g=vec!["minecraft:plains".to_owned();256];c.save(key,&a,&b,&g).unwrap();c.flush_pending().unwrap();let before=c.dirty.len();assert!(c.published().image(0,1,-1,-1,false).is_some());assert!(c.published().image(0,9,-1,-1,false).is_none());let _=c.published().index(0,1,-1,-1,-1,-1);assert_eq!(c.dirty.len(),before);for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());for level in 1..=9{let bytes=c.published().image(0,level,-1,-1,false).unwrap();assert!(is_webp(&bytes));assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8().dimensions(),(512,512));}let t=key.tile();assert_eq!(fs::read(c.published.base_image(t,c.published.bases[&t].revision,true)).unwrap(),c.published().image(0,1,-1,-1,true).unwrap());let raw=load_webp(&c.published.base_image(t,c.published.bases[&t].revision,false),512).unwrap();let fragment=load_webp(&c.published.fragment(t,false),256).unwrap();assert_eq!(fragment,reduce(&raw));assert_eq!(c.published().biome(key,0,0).as_deref(),Some("minecraft:plains"));drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert_eq!(c.count(0),1);assert!(c.dirty.is_empty());assert!(c.published().image(0,9,-1,-1,false).is_some());let changed=RgbaImage::from_pixel(128,128,image::Rgba([1,2,3,255]));c.save(key,&changed,&b,&g).unwrap();c.flush_pending().unwrap();assert_eq!(c.count(0),1);assert_eq!(c.dirty.len(),8);drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert_eq!(c.dirty.len(),8);for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert_eq!(c.clear_dim(0).unwrap(),9);assert_eq!(c.count(0),0);fs::remove_dir_all(root).unwrap();}
+    #[test]fn partial_progress_restart_read_only(){let root=temp();let mut c=Cache::open(&root,"test",127).unwrap();let key=Key{dim:0,x:-1,z:-1};let a=RgbaImage::from_pixel(128,128,image::Rgba([90,120,40,255]));let b=RgbaImage::new(16,16);let g=vec!["minecraft:plains".to_owned();256];c.save(key,&a,&b,&g).unwrap();c.flush_pending().unwrap();let before=c.dirty.len();assert!(c.published().image(0,1,-1,-1,false).is_some());assert!(c.published().image(0,9,-1,-1,false).is_none());let _=c.published().index(0,1,-1,-1,-1,-1);assert_eq!(c.dirty.len(),before);for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());for level in 1..=9{let bytes=c.published().image(0,level,-1,-1,false).unwrap();assert!(is_webp(&bytes));assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8().dimensions(),(512,512));}let t=key.tile();assert_eq!(fs::read(c.published.base_image(t,c.published.bases[&t].revision,true)).unwrap(),c.published().image(0,1,-1,-1,true).unwrap());let raw=load_webp(&c.published.base_image(t,c.published.bases[&t].revision,false),512).unwrap();assert_eq!(raw,image::load_from_memory(&c.published().image(0,1,-1,-1,false).unwrap()).unwrap().to_rgba8());assert!(!c.published.public_image(t,false).exists());assert!(!c.published.public_image(t,true).exists());assert_eq!(c.published().biome(key,0,0).as_deref(),Some("minecraft:plains"));drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert_eq!(c.count(0),1);assert!(c.dirty.is_empty());assert!(c.published().image(0,9,-1,-1,false).is_some());let changed=RgbaImage::from_pixel(128,128,image::Rgba([1,2,3,255]));c.save(key,&changed,&b,&g).unwrap();c.flush_pending().unwrap();assert_eq!(c.count(0),1);assert_eq!(c.dirty.len(),8);drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert_eq!(c.dirty.len(),8);for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert_eq!(c.clear_dim(0).unwrap(),9);assert_eq!(c.count(0),0);fs::remove_dir_all(root).unwrap();}
 }
