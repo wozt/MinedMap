@@ -118,7 +118,7 @@ fn decode_grid(path:&Path)->Result<Vec<Option<Vec<String>>>,String>{let b=read_l
 fn encode_grid(g:&[Option<Vec<String>>])->Result<Vec<u8>,String>{let raw=serde_json::to_vec(g).map_err(err)?;if raw.len()>MAX_META{return Err("Oversize biome metadata".into());}let mut z=ZlibEncoder::new(Vec::new(),Compression::fast());z.write_all(&raw).map_err(err)?;z.finish().map_err(err)}
 
 /// The HTTP layer receives only this immutable, read-only view. No renderer or queue access.
-pub struct Published{atlas:Atlas,atlas_id:u64,root:PathBuf,versions:BTreeMap<TileKey,u64>,qualities:BTreeMap<TileKey,u8>,bases:BTreeMap<TileKey,BaseInfo>}
+pub struct Published{atlas:Atlas,atlas_id:u64,root:PathBuf,versions:BTreeMap<TileKey,u64>,qualities:BTreeMap<TileKey,u8>,subtrees:BTreeMap<TileKey,u64>,bases:BTreeMap<TileKey,BaseInfo>}
 impl Published{
     fn dir(&self,k:TileKey)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join(format!("z{}",k.level))}
     fn work(&self,k:TileKey)->PathBuf{self.root.join(DIMENSIONS[k.dim]).join("work").join(format!("z{}",k.level))}
@@ -161,9 +161,35 @@ impl Published{
         }
         json!({"tiles":tiles,"limited":false})
     }
+    // 0055: volatile subtree fingerprints. A published parent is not proof
+    // of full coverage. Track every published descendant, including beneath
+    // an already published parent. O(9) updates; no disk reads in HTTP queries.
+    fn revision_label(&self,k:TileKey)->Option<String>{self.versions.get(&k).map(|v|if k.level>=3{format!("{}-{}",hex(*v),self.qualities.get(&k).copied().unwrap_or(0))}else{hex(*v)})}
+    fn subtree_part(k:TileKey,rev:u64,q:u8)->u64{
+        let mut b=[0u8;19];b[0]=k.dim as u8;b[1]=k.level;b[2..6].copy_from_slice(&k.x.to_be_bytes());b[6..10].copy_from_slice(&k.z.to_be_bytes());b[10..18].copy_from_slice(&rev.to_be_bytes());b[18]=q;xxh64(&b,0x0055)
+    }
+    fn xor_subtree(&mut self,k:TileKey,part:u64){let mut next=Some(k);while let Some(t)=next{*self.subtrees.entry(t).or_default()^=part;next=t.parent();}}
+    fn rebuild_subtrees(&mut self){
+        self.subtrees.clear();let entries:Vec<_>=self.versions.iter().map(|(k,r)|(*k,*r,self.qualities.get(k).copied().unwrap_or(0))).collect();
+        for (k,r,q) in entries{self.xor_subtree(k,Self::subtree_part(k,r,q));}
+    }
+    fn record_version(&mut self,k:TileKey,rev:u64,q:u8){
+        let q=if k.level>=3{q}else{0};
+        if let Some(old)=self.versions.get(&k).copied(){let oq=self.qualities.get(&k).copied().unwrap_or(0);if old==rev&&oq==q{return;}self.xor_subtree(k,Self::subtree_part(k,old,oq));}
+        self.versions.insert(k,rev);if k.level>=3{self.qualities.insert(k,q);}self.xor_subtree(k,Self::subtree_part(k,rev,q));
+    }
+    pub fn children_index(&self,dim:usize,level:u8,x:i32,z:i32)->Value{
+        let root=TileKey{dim,level,x,z};if !root.valid()||level<=1{return json!({"children":[]});}
+        let children:Vec<_>=root.children().into_iter().filter(|k|self.subtrees.contains_key(k)).map(|k|json!([k.level,k.x,k.z,self.revision_label(k)])).collect();
+        json!({"children":children})
+    }
     pub fn index(&self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->Value{
         let lo=TileKey{dim,level,x:x0,z:z0};let hi=TileKey{dim,level,x:x1,z:z1};if !lo.valid()||!hi.valid()||x0>x1||z0>z1||i64::from(x1-x0+1)*i64::from(z1-z0+1)>1024{return json!({"tiles":[],"pending":0,"limited":true});}
-        let mut tiles=Vec::new();let mut absent=Vec::new();for z in z0..=z1{for x in x0..=x1{let k=TileKey{dim,level,x,z};if let Some(v)=self.versions.get(&k){let rev=if level>=3{format!("{}-{}",hex(*v),self.qualities.get(&k).copied().unwrap_or(0))}else{hex(*v)};tiles.push(json!([x,z,rev]));}else{absent.push([x,z]);}}}json!({"tiles":tiles,"absent":absent,"pending":0,"limited":false})
+        let mut tiles=Vec::new();let mut absent=Vec::new();let mut coverage=Vec::new();
+        for z in z0..=z1{for x in x0..=x1{let k=TileKey{dim,level,x,z};let rev=self.revision_label(k);
+            if let Some(r)=rev.as_ref(){tiles.push(json!([x,z,r]));}else{absent.push([x,z]);}
+            if let Some(token)=self.subtrees.get(&k){coverage.push(json!([x,z,hex(*token),rev]));}
+        }}json!({"tiles":tiles,"absent":absent,"coverage":coverage,"pending":0,"limited":false})
     }
     pub fn biome(&self,k:Key,x:usize,z:usize)->Option<String>{if x>=16||z>=16{return None;}let t=k.tile();let info=self.bases.get(&t)?;if info.mask&(1<<k.slot())==0{return None;}let g=decode_grid(&self.meta(t)).ok()?;g.get(k.slot())?.as_ref()?.get(z*16+x).filter(|s|!s.is_empty()).cloned()}
 }
@@ -177,7 +203,7 @@ impl Cache{
     pub fn open(root:&Path,world:&str,_nether_y:i32,atlas:Atlas)->Result<Self,String>{
         if world.is_empty()||world.len()>100||world=="."||world==".."||world.contains('/')||world.contains('\\')||world.contains('\0'){return Err("Invalid world ID".into());}
         ensure_quality_config(root)?;let config_path=root.join("config.ini");let quality=read_quality(&config_path)?;
-        let atlas_id=atlas.fingerprint();let root=root.join("maps-v4").join(world).join(format!("{atlas_id:016x}"));let mut c=Self{config_path,quality,config_error:None,map_work:BTreeMap::new(),published:Published{atlas,atlas_id,root,versions:BTreeMap::new(),qualities:BTreeMap::new(),bases:BTreeMap::new()},pending:None,dirty:BTreeSet::new(),queue:VecDeque::new(),regions:std::array::from_fn(|_|BTreeMap::new()),counts:[0;3],built:0,errors:0,last_error:None,base_commits:0,parent_updates:BTreeMap::new(),coalesced:0};
+        let atlas_id=atlas.fingerprint();let root=root.join("maps-v4").join(world).join(format!("{atlas_id:016x}"));let mut c=Self{config_path,quality,config_error:None,map_work:BTreeMap::new(),published:Published{atlas,atlas_id,root,versions:BTreeMap::new(),qualities:BTreeMap::new(),subtrees:BTreeMap::new(),bases:BTreeMap::new()},pending:None,dirty:BTreeSet::new(),queue:VecDeque::new(),regions:std::array::from_fn(|_|BTreeMap::new()),counts:[0;3],built:0,errors:0,last_error:None,base_commits:0,parent_updates:BTreeMap::new(),coalesced:0};
         for dim in 0..3{for level in 1..=MAX_LEVEL{let sample=TileKey{dim,level,x:0,z:0};let dir=c.published.work(sample);fs::create_dir_all(&dir).map_err(err)?;fs::create_dir_all(c.published.dir(sample)).map_err(err)?;
             for e in fs::read_dir(&dir).map_err(err)?{let e=e.map_err(err)?;if !e.file_type().map_err(err)?.is_file(){continue;}let name=e.file_name();let Some(name)=name.to_str()else{continue;};if level>=2&&name.strip_suffix(".sample.webp").and_then(parse_stem).is_some(){fs::remove_file(e.path()).map_err(err)?;continue;}let Some((stem,ext))=name.rsplit_once('.')else{continue;};let Some((x,z))=parse_stem(stem)else{continue;};let k=TileKey{dim,level,x,z};if !k.valid(){continue;}
                 match ext{
@@ -194,7 +220,7 @@ impl Cache{
         let bases:Vec<_>=c.published.bases.keys().copied().collect();for k in bases{if c.published.versions.get(&k).copied()!=c.published.bases.get(&k).map(|v|v.revision){c.dirty.insert(k);}let mut p=k;while let Some(parent)=p.parent(){if !c.published.versions.contains_key(&parent){c.dirty.insert(parent);}p=parent;}}
         let parents:Vec<_>=c.published.versions.keys().copied().filter(|k|k.level>1).collect();for k in parents{let mut sig=Vec::with_capacity(36);for child in k.children(){if let Some(rev)=c.published.versions.get(&child){sig.push(1);sig.extend_from_slice(&rev.to_be_bytes());}else{sig.push(0);sig.extend_from_slice(&0u64.to_be_bytes());}}if c.published.versions.get(&k)!=Some(&xxh64(&sig,u64::from(k.level))){c.dirty.insert(k);}}
         let interrupted:Vec<_>=c.dirty.iter().copied().collect();for k in interrupted{let mut p=k;while let Some(parent)=p.parent(){c.dirty.insert(parent);p=parent;}}
-        let mut all:Vec<_>=c.dirty.iter().copied().collect();all.sort_by_key(|k|(k.level,k.dim,k.x,k.z));c.queue.extend(all);Ok(c)
+        let mut all:Vec<_>=c.dirty.iter().copied().collect();all.sort_by_key(|k|(k.level,k.dim,k.x,k.z));c.queue.extend(all);c.published.rebuild_subtrees();Ok(c)
     }
     pub fn published(&self)->&Published{&self.published}
     pub fn has(&self,k:Key)->bool{let bit=1u16<<k.slot();self.pending.as_ref().is_some_and(|p|p.key==k.tile()&&p.mask&bit!=0)||self.published.bases.get(&k.tile()).is_some_and(|v|v.mask&bit!=0)}
@@ -232,7 +258,7 @@ impl Cache{
     fn publish_base(&mut self,k:TileKey,rev:u64)->Result<(),String>{
         if !self.published.has_files(k,rev){return Err("Missing committed Z1 data".into());}
         atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
-        self.published.versions.insert(k,rev);self.built+=1;Ok(())
+        self.published.record_version(k,rev,0);self.built+=1;Ok(())
     }
     // One resumable exact reconstruction per level, at most seven 512² maps in RAM.
     // Only the durable Z1 recipes are read. No lossy public tile is a map input.
@@ -291,7 +317,7 @@ impl Cache{
         }
         if let Some(b)=b.as_ref(){atomic(&self.published.public_image(k,true),b)?;}
         atomic(&self.published.stamp(k),&stamp)?;
-        self.published.versions.insert(k,rev);if k.level>=3{self.published.qualities.insert(k,self.quality);}self.built+=1;Ok(())
+        self.published.record_version(k,rev,self.quality);self.built+=1;Ok(())
     }
     fn build(&mut self,k:TileKey)->Result<bool,String>{
         if k.level==1{let Some(info)=self.published.bases.get(&k).copied()else{return Ok(true);};if self.published.versions.get(&k)==Some(&info.revision)&&self.published.has_files(k,info.revision){return Ok(true);}self.publish_base(k,info.revision)?;return Ok(true);}
@@ -309,7 +335,7 @@ impl Cache{
     #[cfg(test)]pub fn zoom_step(&mut self){self.zoom_step_policy(false);}
     pub fn zoom_step_policy(&mut self,rendering:bool){for _ in 0..self.queue.len().min(64){let Some(k)=self.queue.pop_front()else{return;};if !self.dirty.contains(&k){continue;}if rendering&&self.should_defer(k){self.coalesced=self.coalesced.saturating_add(1);self.queue.push_back(k);continue;}match self.build(k){Ok(true)=>{if let Err(e)=self.finish_dirty(k){self.errors+=1;self.last_error=Some(e);self.queue.push_back(k);}return;},Ok(false)=>{self.queue.push_back(k);if self.map_work.get(&k.level).is_some_and(|w|w.key==k){return;}},Err(e)=>{self.errors+=1;self.last_error=Some(e.clone());tracing::warn!("MinedMap WebP {}: {e}",k.stem());self.queue.push_back(k);return;}}}}
     pub fn zoom_diagnostics(&self)->Value{let mut counts=[[0usize;9];3];let mut pending=[[0usize;9];3];for k in self.published.versions.keys(){counts[k.dim][usize::from(k.level-1)]+=1;}for k in &self.dirty{pending[k.dim][usize::from(k.level-1)]+=1;}let dimensions:Vec<_>=(0..3).map(|d|{let levels:Vec<_>=(1..=MAX_LEVEL).map(|l|json!({"level":l,"published":counts[d][usize::from(l-1)],"pending":pending[d][usize::from(l-1)]})).collect();json!({"id":DIMENSIONS[d],"levels":levels})}).collect();json!({"built":self.built,"errors":self.errors,"last_error":self.last_error,"queued":self.dirty.len(),"webp_quality":quality_label(self.quality),"config_error":self.config_error,"coalesced_checks":self.coalesced,"base_commits":self.base_commits,"dimensions":dimensions})}
-    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=3{return Err("Invalid dimension".into());}if self.pending.as_ref().is_some_and(|p|p.key.dim==dim){self.pending=None;}let n=self.published.versions.keys().filter(|k|k.dim==dim).count();let dir=self.published.root.join(DIMENSIONS[dim]);if dir.exists(){fs::remove_dir_all(&dir).map_err(err)?;}self.published.versions.retain(|k,_|k.dim!=dim);self.published.qualities.retain(|k,_|k.dim!=dim);self.map_work.retain(|_,w|w.key.dim!=dim);self.published.bases.retain(|k,_|k.dim!=dim);self.dirty.retain(|k|k.dim!=dim);self.queue.retain(|k|k.dim!=dim);self.parent_updates.retain(|k,_|k.dim!=dim);self.regions[dim].clear();self.counts[dim]=0;Ok(n)}
+    pub fn clear_dim(&mut self,dim:usize)->Result<usize,String>{if dim>=3{return Err("Invalid dimension".into());}if self.pending.as_ref().is_some_and(|p|p.key.dim==dim){self.pending=None;}let n=self.published.versions.keys().filter(|k|k.dim==dim).count();let dir=self.published.root.join(DIMENSIONS[dim]);if dir.exists(){fs::remove_dir_all(&dir).map_err(err)?;}self.published.versions.retain(|k,_|k.dim!=dim);self.published.qualities.retain(|k,_|k.dim!=dim);self.published.subtrees.retain(|k,_|k.dim!=dim);self.map_work.retain(|_,w|w.key.dim!=dim);self.published.bases.retain(|k,_|k.dim!=dim);self.dirty.retain(|k|k.dim!=dim);self.queue.retain(|k|k.dim!=dim);self.parent_updates.retain(|k,_|k.dim!=dim);self.regions[dim].clear();self.counts[dim]=0;Ok(n)}
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -361,6 +387,17 @@ impl Cache{
         let v=c.published.fallback(0,7,-1,-1);let tiles=v["tiles"].as_array().unwrap();assert_eq!(tiles.len(),2);assert_eq!(tiles[0][0],6);assert_eq!(tiles[1][0],5);assert_eq!(tiles[1][1],-1);assert_eq!(v["limited"],false);
         assert_eq!(c.published.fallback(1,7,-1,-1)["tiles"].as_array().unwrap().len(),0);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]fn recursive_coverage_0055(){
+        let root=temp();let mut c=Cache::open(&root,"test",75,Atlas::empty_for_test()).unwrap();
+        let k=TileKey{dim:0,level:1,x:-129,z:65};let parent=TileKey{dim:0,level:6,x:-5,z:2};let mut top=k;while let Some(p)=top.parent(){top=p;}
+        c.published.record_version(k,11,0);assert!(c.published.subtrees.contains_key(&top));
+        let old=c.published.subtrees[&top];let idx=c.published.index(0,9,top.x,top.z,top.x,top.z);assert_eq!(idx["tiles"].as_array().unwrap().len(),0);assert_eq!(idx["coverage"].as_array().unwrap().len(),1);assert!(idx["coverage"][0][3].is_null());
+        let mut t=top;for l in (1..9).rev(){let v=c.published.children_index(t.dim,t.level,t.x,t.z);let a=v["children"].as_array().unwrap();assert_eq!(a.len(),1);assert_eq!(a[0][0],l);t=TileKey{dim:0,level:l as u8,x:a[0][1].as_i64().unwrap() as i32,z:a[0][2].as_i64().unwrap() as i32};}assert_eq!(t,k);
+        c.published.record_version(parent,22,99);assert_ne!(c.published.subtrees[&top],old);let prev=c.published.subtrees[&top];c.published.record_version(parent,22,95);assert_ne!(c.published.subtrees[&top],prev);
+        let prev=c.published.subtrees[&top];c.published.record_version(k,12,0);assert_ne!(c.published.subtrees[&top],prev);let expected=c.published.subtrees.clone();c.published.rebuild_subtrees();assert_eq!(c.published.subtrees,expected);
+        assert_eq!(c.published.children_index(1,9,top.x,top.z)["children"].as_array().unwrap().len(),0);
+        c.clear_dim(0).unwrap();assert!(c.published.subtrees.is_empty());fs::remove_dir_all(root).unwrap();
     }
     #[test]fn negative_and_levels(){let k=Key{dim:0,x:-1,z:-5};assert_eq!((k.tile().x,k.tile().z,k.slot()),(-1,-2,15));let mut t=k.tile();for level in 1..=9{assert_eq!(t.level,level);assert!(t.valid());if level<9{t=t.parent().unwrap();}}assert!(t.parent().is_none());}
 }

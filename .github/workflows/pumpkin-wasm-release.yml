@@ -43,6 +43,8 @@ jobs:
         run: node tools/test_minedmap_z12_0050.js
       - name: Navigation and fallback regression
         run: node tools/test_minedmap_navigation_0053.js
+      - name: Recursive fallback and grab prediction regression
+        run: node tools/test_minedmap_navigation_0055.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas
