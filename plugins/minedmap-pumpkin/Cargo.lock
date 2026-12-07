@@ -335,12 +335,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fearless_simd"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3772b63c40606beea8fe1f7b06a60de27ceb9bfc2d9dad3427368ca41dc7e62"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -712,7 +706,6 @@ dependencies = [
  "minedmap",
  "pumpkin-plugin-api",
  "serde_json",
- "tola-webp",
  "tracing",
  "xxhash-rust",
 ]
@@ -1331,16 +1324,6 @@ checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "parking_lot",
  "pin-project-lite",
-]
-
-[[package]]
-name = "tola-webp"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "686786b5bb929d46b3cb307a4c394b548a583aee78183119d4019d2acd77a5c8"
-dependencies = [
- "fearless_simd",
- "image-webp",
 ]
 
 [[package]]

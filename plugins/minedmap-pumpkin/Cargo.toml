@@ -15,7 +15,6 @@ pumpkin-plugin-api = { git = "https://github.com/wozt/Pumpkin-chunk-api.git", re
 tracing = "0.1"
 fastnbt = "2.6.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
-tola-webp = "=0.8.1"
 serde_json = "1.0"
 flate2 = "1.1"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
