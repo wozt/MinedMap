@@ -17,7 +17,7 @@ def main():
             with Image.open(io.BytesIO(z.read(path))) as im:
                 if im.width<1 or im.height<im.width or im.width>1024:continue
                 # Animated textures: use the first square frame.
-                im=im.convert("RGBA").crop((0,0,im.width,im.width)).resize((4,4),Image.Resampling.BOX)
+                im=im.convert("RGBA").crop((0,0,im.width,im.width)).resize((8,8),Image.Resampling.NEAREST)
                 tiles[name]=list(im.tobytes())
         for name in sorted(list(tiles)):
             if name.endswith("_top"):tiles[name[:-4]]=tiles[name]

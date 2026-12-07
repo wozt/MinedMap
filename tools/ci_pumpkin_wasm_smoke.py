@@ -54,6 +54,8 @@ MINEDMAP_BIND = "127.0.0.1"
                     assert "offline_sources" in status, status
                     assert status["texture_source"] == "embedded", status
                     assert status["texture_count"] >= 500, status
+                    assert status["texture_pixels_per_block"] == 8, status
+                    assert status["texture_patch"] == "0041", status
                     print("MinedMap status:", json.dumps(status), flush=True)
                     break
                 except (OSError, ValueError):
