@@ -1,0 +1,11 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const s=fs.readFileSync(path.join(__dirname,'../plugins/minedmap-pumpkin/src/preview.js'),'utf8');
+const i=s.indexOf('function worldBorderRects('),j=s.indexOf('let borderLayer=',i);assert.ok(i>=0&&j>i);
+const rects=new Function(s.slice(i,j)+';return worldBorderRects')();
+const size={x:100,y:80};assert.deepEqual(rects(size,{x:20,y:10},{x:70,y:50}),[[0,0,100,10],[0,50,100,30],[0,10,20,40],[70,10,30,40]]);
+assert.deepEqual(rects(size,{x:-20,y:-10},{x:150,y:90}),[[0,0,100,0],[0,80,100,0],[0,0,0,80],[100,0,0,80]]);
+assert.equal(rects(size,{x:120,y:20},{x:160,y:40})[0][2],100);
+assert.deepEqual(rects(size,{x:70,y:50},{x:20,y:10}),rects(size,{x:20,y:10},{x:70,y:50}));
+assert.ok(s.includes("pane.style.zIndex='350'"));assert.ok(s.includes('fill:false,interactive:false'));
+assert.ok(s.includes('snapshotCarry(old,snap)'));assert.ok(!s.includes('ZOOM_TRANSITION_MS'));
+console.log('0065: border mask geometry, offscreen and negative coordinates passed');

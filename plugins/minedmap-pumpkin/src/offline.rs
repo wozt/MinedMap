@@ -82,9 +82,10 @@ impl Job{
     pub fn status(&self)->serde_json::Value{serde_json::json!({"mode":if self.skip_cached{"missingrender"}else if self.radius.is_some(){"radiusrender"}else{"fullrender"},"source_chunks_seen":self.source_chunks,"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"skipped":self.skipped,"last_error":self.last_error,"failed_records":self.failed.len(),"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
     /// A single region open or a single verified chunk per invocation.
     /// Returns true only after all matching saved regions are exhausted.
-    pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas)->bool{
+    pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,borders:&[Option<crate::border::Border>;3])->bool{
         if self.current.is_none(){
             let Some(input)=self.files.pop_front()else{return true;};
+            if borders[input.dim].is_some_and(|b|!b.region(input.x,input.z)){self.regions_done+=1;return false;}
             match saved_world::list_chunk_slots(&self.world,&dimension(input.dim),input.x,input.z){
                 Ok(slots) if slots.iter().all(|&s|s<1024)=>{
                     let mut slots=slots;slots.sort_unstable();slots.dedup();
@@ -99,8 +100,9 @@ impl Job{
         let Some(mut current)=self.current.take()else{return false;};
         let Some(slot)=current.indices.pop_front()else{self.regions_done+=1;return false;};
         let key=Key{dim:current.input.dim,x:current.input.x*32+(slot%32) as i32,z:current.input.z*32+(slot/32) as i32};
+        if borders[key.dim].is_some_and(|b|!b.chunk(key)){self.skipped+=1;current.chunk_attempt=0;self.current=Some(current);return false;}
         if self.radius.is_none_or(|r|r.contains(key)){
-            if self.skip_cached && cache.has(key){self.skipped+=1;self.current=Some(current);return false;}
+            if self.skip_cached && cache.has_for_border(key,borders[key.dim]){self.skipped+=1;self.current=Some(current);return false;}
             let raw=match saved_world::read_chunk_nbt(&self.world,&dimension(key.dim),key.x,key.z){
                 Ok(Some(raw))=>raw,Ok(None)=>{self.error(format!("{} chunk ({},{}): saved chunk disappeared",DIMENSIONS[key.dim],key.x,key.z));current.chunk_attempt=0;self.current=Some(current);return false;},
                 Err(e)=>{let message=format!("{} chunk ({},{}): {}",DIMENSIONS[key.dim],key.x,key.z,api_error(e));if current.chunk_attempt<2{current.chunk_attempt+=1;self.retries+=1;tracing::warn!("MinedMap chunk retry: {message}");current.indices.push_front(slot);}else{current.chunk_attempt=0;self.error(message);}self.current=Some(current);return false;}
@@ -108,7 +110,7 @@ impl Job{
             current.chunk_attempt=0;self.scanned+=1;
             let result=(||->Result<(),String>{
                 let data=fastnbt::from_bytes::<de::Chunk>(&raw).map_err(fail)?;
-                let (map,light)=render(&data,key,blocks,biomes,nether_y,atlas,&mut self.scratch)?;cache.save(key,&map,&light,&self.scratch.names)
+                let (mut map,mut light)=render(&data,key,blocks,biomes,nether_y,atlas,&mut self.scratch,borders[key.dim])?;if let Some(b)=borders[key.dim]{b.mask(key,&mut map,&mut light,&mut self.scratch.names);}cache.save(key,&map,&light,&self.scratch.names)
             })();
             match result{Ok(())=>self.rendered+=1,Err(e)=>self.error(format!("{} chunk ({},{}): {e}",DIMENSIONS[key.dim],key.x,key.z))}
         }
@@ -130,10 +132,10 @@ fn block_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)
     let idx=if n==1{0}else{let bits=((usize::BITS-(n-1).leading_zeros()) as usize).max(4);let per=64/bits;let i=y.rem_euclid(16) as usize*256+z*16+x;let word=*block_states.data.as_ref()?.get(i/per)? as u64;((word>>((i%per)*bits))&((1u64<<bits)-1)) as usize};
     Some(block_states.palette.get(idx)?.as_ref())
 }
-fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(Vec<u8>,RgbaImage),String>{
+fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch,border:Option<crate::border::Border>)->Result<(Vec<u8>,RgbaImage),String>{
     scratch.reset();
     let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
-    let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
+    let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();pending.retain(|c|border.is_none_or(|b|b.column(key,c.x.0 as i32,c.z.0 as i32)));let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
     let air=[blocks.get("minecraft:air"),blocks.get("minecraft:cave_air"),blocks.get("minecraft:void_air")];
     let mut ceiling=Vec::new();
     for section in chunk.sections().rev(){

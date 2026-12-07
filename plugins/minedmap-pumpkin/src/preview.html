@@ -42,7 +42,7 @@ main.prediction-debug #map{inset:auto;left:-50%;top:-50%;width:200%;height:200%;
 (function(){
  const status=document.getElementById('status');
  const show=message=>{status.textContent=message;console.warn('[MinedMap]',message);};
- window.addEventListener('error',e=>{if(e.message&&!window.__minedmapReady0064)show('Map startup error: '+e.message);});
+ window.addEventListener('error',e=>{if(e.message&&!window.__minedmapReady0065)show('Map startup error: '+e.message);});
  function load(src,ready,done,attempt=1){
   const script=document.createElement('script');script.async=false;
   script.src=src+(attempt>1?'?retry='+attempt+'-'+Date.now():'');
@@ -50,6 +50,6 @@ main.prediction-debug #map{inset:auto;left:-50%;top:-50%;width:200%;height:200%;
   script.onerror=()=>{script.remove();show('Failed to load '+src+' ('+attempt+'/3)');if(attempt<3)setTimeout(()=>load(src,ready,done,attempt+1),1000*attempt);};
   document.head.append(script);
  }
- load('/leaflet.js',()=>!!window.L,()=>load('/preview-0064.js',()=>window.__minedmapReady0064===true,()=>{}));
+ load('/leaflet.js',()=>!!window.L,()=>load('/preview-0065.js',()=>window.__minedmapReady0065===true,()=>{}));
 })();
 </script></body></html>

@@ -55,10 +55,11 @@ impl Work {
         Ok((map,DynamicImage::ImageLumaA8(light).to_rgba8(),self.biome_names))
     }
     // One position per iteration, with bounded additional calls on new IDs and surfaces.
-    fn step(&mut self,chunk:&Chunk,budget:usize,blocks:&BlockTypes,biomes:&BiomeTypes,names:&mut HashMap<u16,(String,Option<BlockColor>)>) {
+    fn step(&mut self,chunk:&Chunk,budget:usize,blocks:&BlockTypes,biomes:&BiomeTypes,names:&mut HashMap<u16,(String,Option<BlockColor>)>,border:Option<crate::border::Border>) {
         for _ in 0..budget {
             if self.column>=256 {break;}
             let x=(self.column%16) as i32;let z=(self.column/16) as i32;
+            if border.is_some_and(|b|!b.column(self.key,x,z)){self.finish_column();continue;}
             let coords=LayerBlockCoords{x:BlockX::new(x as usize),z:BlockZ::new(z as usize)};
             let y=match self.y{Some(y)=>y,None=>{let y=if self.key.dim==1{self.max_y}else{{let top=chunk.get_top_block_y(x,z);if top<=self.min_y{self.max_y}else{top.saturating_add(1).clamp(self.min_y,self.max_y)}}};self.y=Some(y);y}};
             let pos=||BlockPos{x,y,z};
@@ -107,6 +108,7 @@ impl Work {
 }
 
 pub struct Capture {
+    pub borders:[Option<crate::border::Border>;3],
     pub budget:usize, radius:i32, refresh:u64, nether_y:i32, settings:crate::cache::Settings, settings_error:Option<String>, root:PathBuf, world:Option<String>,
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],spawn_centers:[Option<(i32,i32)>;3],
     changed:std::collections::BTreeMap<Key,u64>,live_forced:HashSet<Key>,last_report_completed:u64,
@@ -128,12 +130,12 @@ impl Capture {
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
         crate::cache::ensure_quality_config(root)?;
         let atlas=Atlas::load(&root.join("textures.json"))?;
-        Ok(Self{atlas,budget,radius,refresh,nether_y,settings,settings_error:None,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],changed:std::collections::BTreeMap::new(),live_forced:HashSet::new(),last_report_completed:0,work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v4.json").is_file(),rate:0.0,rate_sample:None})
+        Ok(Self{borders:[None;3],atlas,budget,radius,refresh,nether_y,settings,settings_error:None,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],changed:std::collections::BTreeMap::new(),live_forced:HashSet::new(),last_report_completed:0,work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v4.json").is_file(),rate:0.0,rate_sample:None})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
-        let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0064","navigation_patch":"0064","config_patch":"0060","http":{"max_clients":self.settings.max_clients,"accept_per_cycle":self.settings.accept_per_cycle},"interface":self.settings.interface_json(),"settings_error":self.settings_error,"nether_requested":self.settings.nether_height,"nether_ceiling":self.nether_y,"architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"world_border":self.borders[i].map(|b|b.json()),"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0065","navigation_patch":"0065","config_patch":"0060","http":{"max_clients":self.settings.max_clients,"accept_per_cycle":self.settings.accept_per_cycle},"interface":self.settings.interface_json(),"settings_error":self.settings_error,"nether_requested":self.settings.nether_height,"nether_ceiling":self.nether_y,"architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn atomic_json(&self,name:&str,v:&serde_json::Value)->Result<(),String>{
         use std::io::Write;
@@ -234,6 +236,13 @@ impl Capture {
             for w in &worlds{if w.get_id()!=id{continue;}if let Some(dim)=dimension(&w.get_dimension()){let p=w.get_spawn_location().pos;let center=(p.x.div_euclid(16),p.z.div_euclid(16));self.spawn_centers[dim]=Some(center);self.centers[dim]=Some(center);}}
             match Cache::open(&self.root,id,self.nether_y,self.atlas.clone()){Ok(c)=>{match c.nether_height_marker(){Ok(y)=>self.nether_y=y,Err(e)=>{tracing::warn!("MinedMap Nether marker: {e}");self.status="cache_error";return;}}self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
+        // The API is read-only here; each dimension reports its own border.
+        if self.tick%20==1||self.borders.iter().all(Option::is_none){
+            for w in server.get_all_worlds(){if self.world.as_deref()!=Some(w.get_id().as_str()){continue;}if let Some(d)=dimension(&w.get_dimension()){
+                let border=w.get_border();let next=crate::border::Border::new(border.get_center_x(),border.get_center_z(),border.get_diameter());
+                if next!=self.borders[d]{if self.work.as_ref().is_some_and(|work|work.key.dim==d){if let Some(work)=self.work.take(){self.live_forced.insert(work.key);self.queue.push_front(work.key);}}self.borders[d]=next;}
+            }}
+        }
         if self.tick%20==1{match crate::cache::Settings::load(&self.root){Ok(v)=>{self.settings=v;self.settings_error=None;},Err(e)=>{self.settings_error=Some(e);}}if let Some(cache)=self.cache.as_mut(){cache.poll_quality();}}
         if self.tick%1200==1 || (self.source_error.is_some() && self.tick%100==0){
             if let Some(world)=self.world.as_deref(){match crate::offline::inventory(world){Ok(counts)=>{self.source_counts=counts;self.source_error=None;},Err(e)=>{self.source_error=Some(e);}}}
@@ -279,7 +288,7 @@ impl Capture {
             // Cap both completed units and elapsed time. One difficult chunk can
             // exceed the soft time budget; never render a whole region in one call.
             let start=std::time::Instant::now();let mut finished=false;let before=job.regions_done;
-            for _ in 0..self.offline_budget{if job.step(self.cache.as_mut().expect("cache initialized"),&self.blocks,&self.biomes,self.nether_y,&self.atlas){finished=true;break;}if start.elapsed()>=std::time::Duration::from_millis(self.offline_ms){break;}}
+            for _ in 0..self.offline_budget{if job.step(self.cache.as_mut().expect("cache initialized"),&self.blocks,&self.biomes,self.nether_y,&self.atlas,&self.borders){finished=true;break;}if start.elapsed()>=std::time::Duration::from_millis(self.offline_ms){break;}}
             let changed=job.regions_done!=before;
             if finished{if let Err(e)=self.cache.as_mut().expect("cache initialized").flush_pending(){self.status="cache_error";tracing::warn!("MinedMap final base flush: {e}");return;}let mut status=job.status();status["result"]=serde_json::json!(if job.errors==0{"complete"}else{"complete_with_errors"});tracing::info!("MinedMap offline render finished: {status}");let mut report=job.failure_report();report["status"]=status.clone();if let Err(e)=self.atomic_json("render-result-v4.json",&report){tracing::warn!("MinedMap result persistence: {e}");}self.last_offline=Some(status);self.offline=None;self.forget_job();self.rate=0.0;self.rate_sample=None;self.attempted.clear();self.status="idle";}else if changed||self.tick%100==0{self.persist_job();}
             return;
@@ -291,6 +300,7 @@ impl Capture {
         if self.work.is_none(){
             let key=loop {
                 let Some(k)=self.queue.pop_front() else{self.status="waiting_for_loaded_chunks";return;};
+                if self.borders[k.dim].is_some_and(|b|!b.chunk(k)){self.live_forced.remove(&k);continue;}
                 let cached=self.cache.as_ref().is_some_and(|c|c.has(k));
                 if self.live_forced.remove(&k)||self.attempted.get(&k).is_none_or(|t|self.tick.saturating_sub(*t)>=if cached{self.refresh}else{100}){break k;}
             };
@@ -299,15 +309,17 @@ impl Capture {
             self.work=Some(Work::new(key,min_y,max_y));
         }
         let Some(mut work)=self.work.take() else{return;};let key=work.key;
+        if self.borders[key.dim].is_some_and(|b|!b.chunk(key)){return;}
         let Some(world)=server.get_all_worlds().into_iter().find(|w|self.world.as_deref()==Some(w.get_id().as_str())&&dimension(&w.get_dimension())==Some(key.dim)) else {self.status="waiting_for_dimension";return;};
         if world.get_min_y()!=work.min_y {self.status="unsupported_height";return;}
         self.probes=self.probes.saturating_add(1);
         let Some(chunk)=world.get_chunk(key.x,key.z) else {self.misses=self.misses.saturating_add(1);self.status="waiting_for_loaded_chunks";return;};
         self.status="sampling";
-        work.step(&chunk,self.budget,&self.blocks,&self.biomes,&mut self.names);
+        work.step(&chunk,self.budget,&self.blocks,&self.biomes,&mut self.names,self.borders[key.dim]);
         if work.column<256{self.work=Some(work);return;}
         let unknown=work.unknown;
-        match work.render(&self.atlas).and_then(|(map,light,names)|self.cache.as_mut().expect("cache initialized").save(key,&map,&light,&names)){
+        let border=self.borders[key.dim];
+        match work.render(&self.atlas).and_then(|(mut map,mut light,mut names)|{if let Some(b)=border{b.mask(key,&mut map,&mut light,&mut names);}self.cache.as_mut().expect("cache initialized").save(key,&map,&light,&names)}){
             Ok(())=>{self.completed=self.completed.saturating_add(1);self.status="ready";self.attempted.insert(key,self.tick);tracing::debug!("MinedMap: rendered {} ({},{}) unknown={}",DIMENSIONS[key.dim],key.x,key.z,unknown);},
             Err(e)=>{self.status="render_error";tracing::warn!("MinedMap tile: {e}");}
         }

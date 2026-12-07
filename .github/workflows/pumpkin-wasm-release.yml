@@ -53,6 +53,8 @@ jobs:
         run: node tools/test_minedmap_retention_0062.js
       - name: Coverage-based zoom transition regression
         run: node tools/test_minedmap_transition_0064.js
+      - name: World border geometry regression
+        run: node tools/test_minedmap_border_0065.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

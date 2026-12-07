@@ -204,7 +204,7 @@ impl Published{
             if let Some(token)=self.subtrees.get(&k){coverage.push(json!([x,z,hex(*token),rev]));}
         }}json!({"tiles":tiles,"absent":absent,"coverage":coverage,"pending":0,"limited":false})
     }
-    pub fn biome(&self,k:Key,x:usize,z:usize)->Option<String>{if x>=16||z>=16{return None;}let t=k.tile();let info=self.bases.get(&t)?;if info.mask&(1<<k.slot())==0{return None;}let g=decode_grid(&self.meta(t)).ok()?;g.get(k.slot())?.as_ref()?.get(z*16+x).filter(|s|!s.is_empty()).cloned()}
+    pub fn biome(&self,k:Key,x:usize,z:usize)->Option<String>{if x>=16||z>=16{return None;}let t=k.tile();let info=self.bases.get(&t)?;if info.mask&(1<<k.slot())==0{return None;}let g=decode_grid(&self.meta(t)).ok()?;g.get(k.slot())?.as_ref()?.get(z*16+x).filter(|s|!s.is_empty()&&s.as_str()!=crate::border::OMITTED).cloned()}
 }
 struct Pending{key:TileKey,map:Vec<u8>,light:RgbaImage,mask:u16,grid:Vec<Option<Vec<String>>>,dirty:bool}
 impl Pending{
@@ -237,6 +237,14 @@ impl Cache{
     }
     pub fn published(&self)->&Published{&self.published}
     pub fn has(&self,k:Key)->bool{let bit=1u16<<k.slot();self.pending.as_ref().is_some_and(|p|p.key==k.tile()&&p.mask&bit!=0)||self.published.bases.get(&k.tile()).is_some_and(|v|v.mask&bit!=0)}
+    // A clipped chunk is complete only for columns inside today's border.
+    // Decode metadata only on missingrender, never on normal live scheduling.
+    pub fn has_for_border(&self,k:Key,border:Option<crate::border::Border>)->bool{
+        if !self.has(k){return false;}
+        let complete=|names:&[String]|names.iter().enumerate().all(|(i,n)|n.as_str()!=crate::border::OMITTED||border.is_some_and(|b|!b.column(k,(i%16) as i32,(i/16) as i32)));
+        if let Some(p)=self.pending.as_ref().filter(|p|p.key==k.tile()){return p.grid[k.slot()].as_deref().is_some_and(complete);}
+        decode_grid(&self.published.meta(k.tile())).ok().and_then(|g|g.get(k.slot()).cloned().flatten()).is_some_and(|g|complete(&g))
+    }
     pub fn count(&self,dim:usize)->usize{self.counts[dim]}
     pub fn region_count(&self,dim:usize)->usize{self.regions[dim].len()}
     pub fn center(&self,dim:usize)->Option<(i32,i32)>{self.published.bases.keys().find(|k|k.dim==dim).map(|k|(k.x*4+2,k.z*4+2))}
