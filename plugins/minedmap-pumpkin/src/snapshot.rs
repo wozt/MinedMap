@@ -91,6 +91,7 @@ impl Work {
 pub struct Capture {
     pub budget:usize, radius:i32, refresh:u64, nether_y:i32, root:PathBuf, world:Option<String>,
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],spawn_centers:[Option<(i32,i32)>;3],
+    changed:std::collections::BTreeMap<Key,u64>,live_forced:HashSet<Key>,last_report_completed:u64,
     work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
     blocks:BlockTypes, biomes:BiomeTypes, fallback:(i32,i32), online:usize, matching:usize, probes:u64, misses:u64, completed:u64,
     atlas:Atlas, offline:Option<Job>,last_offline:Option<serde_json::Value>,paused:bool,offline_budget:usize,offline_ms:u64,zoom_interval:u64,source_counts:[usize;3],source_error:Option<String>,players:serde_json::Value,mintps:f64,restore_pending:bool,rate:f64,rate_sample:Option<(std::time::Instant,u64)>,
@@ -107,12 +108,12 @@ impl Capture {
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
         let atlas=Atlas::load(&root.join("textures.json"))?;
-        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v2.json").is_file(),rate:0.0,rate_sample:None})
+        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],changed:std::collections::BTreeMap::new(),live_forced:HashSet::new(),last_report_completed:0,work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v2.json").is_file(),rate:0.0,rate_sample:None})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0035","architecture":"webp-v2","render_patch":"0036","zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0035","architecture":"webp-v2","render_patch":"0038","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn atomic_json(&self,name:&str,v:&serde_json::Value)->Result<(),String>{
         use std::io::Write;
@@ -128,11 +129,11 @@ impl Capture {
     pub fn matches_world(&self,id:&str)->bool{self.world.as_deref()==Some(id)}
     pub fn shutdown(&mut self){self.persist_job();}
     pub fn set_paused(&mut self,paused:bool){self.paused=paused;self.status=if paused{"paused"}else{"idle"};self.persist_job();}
-    pub fn cancel_job(&mut self){self.persist_job();self.forget_job();self.rate=0.0;self.rate_sample=None;if let Some(job)=self.offline.take(){let mut s=job.status();s["result"]=serde_json::json!("cancelled");self.last_offline=Some(s);}self.work=None;self.queue.clear();self.attempted.clear();self.status=if self.paused{"paused"}else{"idle"};}
+    pub fn cancel_job(&mut self){self.persist_job();self.forget_job();self.rate=0.0;self.rate_sample=None;if let Some(job)=self.offline.take(){let mut s=job.status();s["result"]=serde_json::json!("cancelled");self.last_offline=Some(s);}self.work=None;self.queue.clear();self.changed.clear();self.live_forced.clear();self.attempted.clear();self.status=if self.paused{"paused"}else{"idle"};}
     pub fn start_job(&mut self,dim:Option<usize>,radius:Option<Radius>)->Result<String,String>{
         if self.offline.is_some()||self.restore_pending{return Err("A fullrender or pending checkpoint already exists; cancel it first".into());}
         if self.cache.is_none(){return Err("Map cache not initialized".into());}let world=self.world.as_deref().ok_or("World not initialized")?;
-        let mut job=Job::new(world,dim,radius)?;job.prioritize(self.spawn_centers);let n=job.regions_total;self.work=None;self.queue.clear();self.offline=Some(job);self.paused=false;self.last_offline=None;self.status="offline_render";self.rate=0.0;self.rate_sample=None;self.persist_job();Ok(format!("Offline render queued: {n} accessible region(s). No chunks will be loaded or generated."))
+        let mut job=Job::new(world,dim,radius)?;job.prioritize(self.spawn_centers);let n=job.regions_total;self.offline=Some(job);self.paused=false;self.last_offline=None;self.status="offline_render";self.rate=0.0;self.rate_sample=None;self.persist_job();Ok(format!("Offline render queued: {n} accessible region(s). No chunks will be loaded or generated."))
     }
     pub fn clear(&mut self,dim:Option<usize>)->Result<String,String>{self.set_paused(true);self.cancel_job();let cache=self.cache.as_mut().ok_or("Map cache not initialized")?;let mut n=0;for d in 0..3{if dim.is_none_or(|v|v==d){n+=cache.clear_dim(d)?;}}Ok(format!("Removed {n} map-cache file(s). Minecraft world untouched. Rendering paused; use /minedmap resume or fullrender."))}
     fn refresh_queue(&mut self,server:&Server) {
@@ -169,6 +170,38 @@ impl Capture {
         // Keep retry metadata bounded to active neighbourhoods and recent captures.
         self.attempted.retain(|_,t|self.tick.saturating_sub(*t)<self.refresh.max(100)*2);
     }
+
+    pub fn accept_changes(&mut self,inbox:&crate::live_events::Inbox){
+        let Ok(mut q)=inbox.lock()else{return;};
+        let Some(world)=self.world.as_deref()else{return;};
+        for ((id,k),_) in std::mem::take(&mut *q){
+            if id==world&&self.changed.len()<8192{self.changed.insert(k,self.tick.saturating_add(100));}
+        }
+    }
+    fn collect_live(&mut self,server:&Server){
+        self.online=0;self.matching=0;
+        let Some(id)=self.world.as_deref()else{return;};
+        let Some(cache)=self.cache.as_ref()else{return;};
+        let players=server.get_all_players();self.online=players.len();
+        let mut targets=Vec::new();
+        for p in players.into_iter().take(128){let w=p.get_world();if w.get_id()!=id{continue;}let Some(dim)=dimension(&w.get_dimension())else{continue;};let (x,_,z)=p.get_position();let (Some(x),Some(z))=(player_chunk(x),player_chunk(z))else{continue;};self.matching+=1;self.centers[dim]=Some((x,z));
+            for dz in -self.radius..=self.radius{for dx in -self.radius..=self.radius{let k=Key{dim,x:x+dx,z:z+dz};if valid(k.x,k.z)&&!cache.has(k)&&self.attempted.get(&k).is_none_or(|t|self.tick.saturating_sub(*t)>=100){targets.push(k);}}}
+        }
+        // Explicit edits bypass the normal mapped-chunk refresh cooldown.
+        let ready:Vec<_>=self.changed.iter().filter(|(_,due)|**due<=self.tick).map(|(k,_)|*k).collect();
+        for k in ready{if self.queue.len()>=8192{break;}if self.work.as_ref().is_some_and(|w|w.key==k){continue;}self.changed.remove(&k);self.attempted.remove(&k);self.queue.retain(|v|*v!=k);self.queue.push_front(k);self.live_forced.insert(k);}
+        for k in targets{if self.queue.len()>=8192{break;}if !self.queue.contains(&k)&&self.work.as_ref().is_none_or(|w|w.key!=k){self.queue.push_back(k);}}
+        self.attempted.retain(|_,t|self.tick.saturating_sub(*t)<self.refresh.max(100)*2);
+    }
+    fn report_ops(&mut self,server:&Server){
+        if self.tick%600!=1{return;}
+        if self.offline.is_none()&&self.queue.is_empty()&&self.changed.is_empty()&&self.work.is_none()&&self.completed==self.last_report_completed{return;}
+        self.last_report_completed=self.completed;
+        let global=self.offline.as_ref().map(|j|format!("{}/{} regions, {} chunks, {} errors",j.regions_done,j.regions_total,j.rendered,j.errors)).unwrap_or_else(||"idle".into());
+        let msg=format!("[MinedMap] Fullrender: {global} | Live: {} queued, {} edits, {} completed | {:.1} chunks/s | TPS {:.1}",self.queue.len(),self.changed.len(),self.completed,self.rate,server.get_tps());
+        for p in server.get_all_players(){use pumpkin_plugin_api::permission::PermissionLevel::*;if matches!(p.get_permission_level(),One|Two|Three|Four){p.send_system_message(pumpkin_plugin_api::text::TextComponent::text(&msg),false);}}
+    }
+
     pub fn step(&mut self,server:Server) {
         self.tick=self.tick.saturating_add(1);
         if self.tick==1{if let Ok(bytes)=std::fs::read(self.root.join("render-settings.json")){if let Ok(v)=serde_json::from_slice::<serde_json::Value>(&bytes){if let Some(n)=v["budget"].as_u64().filter(|n|(1..=64).contains(n)){self.offline_budget=n as usize;}if let Some(n)=v["ms"].as_u64().filter(|n|(1..=30).contains(n)){self.offline_ms=n;}if let Some(n)=v["mintps"].as_f64().filter(|n|(10.0..=20.0).contains(n)){self.mintps=n;}}}}
@@ -198,6 +231,14 @@ impl Capture {
         if self.tick%20==1{if let Some(j)=self.offline.as_ref(){let now=std::time::Instant::now();if let Some((prev,n))=self.rate_sample{let dt=now.duration_since(prev).as_secs_f64();if dt>0.0{let r=j.rendered.saturating_sub(n) as f64/dt;self.rate=if self.rate==0.0{r}else{self.rate*0.7+r*0.3};}}self.rate_sample=Some((now,j.rendered));}}
         if !healthy && self.offline.is_some(){self.status="waiting_for_tps";return;}
         if self.paused{self.status="paused";return;}
+        if self.tick%100==1 {self.collect_live(&server);}
+        self.report_ops(&server);
+        // One out of four scheduler callbacks is available to the live lane;
+        // all others keep processing the global job. No player-triggered pause.
+        if healthy && (self.offline.is_none()||self.tick%4==0) && (!self.queue.is_empty()||self.work.is_some()){
+            self.live_step(&server);
+            return;
+        }
         if let Some(job)=self.offline.as_mut(){self.status="offline_render";
             // Cap both completed units and elapsed time. One difficult chunk can
             // exceed the soft time budget; never render a whole region in one call.
@@ -207,12 +248,15 @@ impl Capture {
             if finished{if let Err(e)=self.cache.as_mut().expect("cache initialized").flush_pending(){self.status="cache_error";tracing::warn!("MinedMap final base flush: {e}");return;}let mut status=job.status();status["result"]=serde_json::json!(if job.errors==0{"complete"}else{"complete_with_errors"});tracing::info!("MinedMap offline render finished: {status}");let mut report=job.failure_report();report["status"]=status.clone();if let Err(e)=self.atomic_json("render-result-v2.json",&report){tracing::warn!("MinedMap result persistence: {e}");}self.last_offline=Some(status);self.offline=None;self.forget_job();self.rate=0.0;self.rate_sample=None;self.attempted.clear();self.status="idle";}else if changed||self.tick%100==0{self.persist_job();}
             return;
         }
-        if self.tick%20==1 || self.queue.is_empty() && self.work.is_none() && self.tick%20==0 {self.refresh_queue(&server);}
+        if healthy&&self.online==0&&self.tick%100==1&&self.queue.is_empty()&&self.work.is_none(){self.refresh_queue(&server);}
+        if healthy{self.live_step(&server);}
+    }
+    fn live_step(&mut self,server:&Server){
         if self.work.is_none(){
             let key=loop {
                 let Some(k)=self.queue.pop_front() else{self.status="waiting_for_loaded_chunks";return;};
                 let cached=self.cache.as_ref().is_some_and(|c|c.has(k));
-                if self.attempted.get(&k).is_none_or(|t|self.tick.saturating_sub(*t)>=if cached{self.refresh}else{100}){break k;}
+                if self.live_forced.remove(&k)||self.attempted.get(&k).is_none_or(|t|self.tick.saturating_sub(*t)>=if cached{self.refresh}else{100}){break k;}
             };
             self.attempted.insert(key,self.tick);
             let min_y=if key.dim==0{-64}else{0};let max_y=match key.dim{0=>319,1=>self.nether_y,_=>255};

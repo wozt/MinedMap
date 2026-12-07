@@ -6,6 +6,7 @@ mod offline;
 mod admin;
 mod texture;
 mod players;
+mod live_events;
 use http::{HttpServer,Response};
 use snapshot::Capture;
 use cache::Key;
@@ -55,7 +56,8 @@ impl Plugin for MinedMapPlugin{
         tracing::info!("MinedMap: HTTP listening on {}; progressive loaded chunks, budget {}",config.socket_addr(),capture.budget);
         admin::register(&context,Arc::clone(&self.state))?;
         *self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?=Some(State{http,capture});
-        let shared=Arc::clone(&self.state);let id=context.schedule_repeating_task(20,1,move|server|{if let Ok(mut guard)=shared.try_lock(){if let Some(State{http,capture})=guard.as_mut(){http.poll(|path|route(capture,path));capture.step(server);}}});
+        let inbox=live_events::Inbox::default();live_events::register(&context,inbox.clone())?;
+        let shared=Arc::clone(&self.state);let id=context.schedule_repeating_task(20,1,move|server|{if let Ok(mut guard)=shared.try_lock(){if let Some(State{http,capture})=guard.as_mut(){http.poll(|path|route(capture,path));capture.accept_changes(&inbox);capture.step(server);}}});
         *self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?=Some(id);Ok(())
     }
     fn on_unload(&self,_context:Context)->pumpkin_plugin_api::Result<()>{if let Some(id)=self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?.take(){cancel_task(id);}if let Some(mut state)=self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?.take(){state.capture.shutdown();}Ok(())}
