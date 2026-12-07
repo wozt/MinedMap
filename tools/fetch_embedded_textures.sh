@@ -9,8 +9,5 @@ python3 tools/validate_repository_atlas.py "$atlas"
 mkdir -p "$out"
 install -m 0644 "$atlas" "$out/textures.json"
 # Do not mislabel a user-supplied atlas as Pixel Perfection or Creative Commons.
-for f in LICENSE-textures.md UPSTREAM-README.md TEXTURE-NOTICE.txt; do
-    test -s "texture-notices/$f" || { echo "Missing texture-notices/$f" >&2; exit 1; }
-    install -m 0644 "texture-notices/$f" "$out/$f"
-done
+
 sha256sum "$out/textures.json"
