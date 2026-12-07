@@ -46,9 +46,18 @@ fn parse_quality(v:&Value)->Result<u8,String>{
 #[derive(Clone,Debug,PartialEq)]
 pub struct Settings{
     pub quality:u8,pub nether_height:i32,pub show_dimensions:[bool;3],pub show_stats:bool,
-    pub show_coordinates:bool,pub show_biome:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
+    pub show_coordinates:bool,pub show_biome:bool,pub show_prediction_debug:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
 }
-impl Default for Settings{fn default()->Self{Self{quality:0,nether_height:75,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
+impl Default for Settings{fn default()->Self{Self{quality:0,nether_height:75,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,show_prediction_debug:false,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
+#[cfg(test)]
+#[test]
+fn prediction_debug_setting_0056(){
+    assert!(!Settings::parse("[interface]\nshow_stats=true\n").unwrap().show_prediction_debug);
+    let v=Settings::parse("[render]\nwebp_quality=q99\n[interface]\nshow_prediction_debug=true\n").unwrap();
+    assert!(v.show_prediction_debug);assert_eq!(v.quality,99);
+    assert_eq!(v.interface_json()["show_prediction_debug"],true);
+    assert!(Settings::parse("[interface]\nshow_prediction_debug=maybe\n").is_err());
+}
 impl Settings{
     pub fn parse(input:&str)->Result<Self,String>{
         let mut v=Self::default();let mut section="";let mut seen=BTreeSet::new();
@@ -67,6 +76,7 @@ impl Settings{
                 ("interface","show_stats")=>v.show_stats=boolean()?,
                 ("interface","show_coordinates")=>v.show_coordinates=boolean()?,
                 ("interface","show_biome")=>v.show_biome=boolean()?,
+                ("interface","show_prediction_debug")=>v.show_prediction_debug=boolean()?,
                 ("interface","panel_opacity")=>v.panel_opacity=number(50,100)? as u8,
                 ("overlay","text_size")=>v.text_size=number(10,36)? as u8,
                 ("overlay","text_color")=>{if value.len()!=7||!value.starts_with('#')||!value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit){return Err("text_color must be #RRGGBB".into());}v.text_color=value.into();},
@@ -74,14 +84,14 @@ impl Settings{
             }
         }Ok(v)
     }
-    pub fn interface_json(&self)->Value{json!({"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
+    pub fn interface_json(&self)->Value{json!({"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"show_prediction_debug":self.show_prediction_debug,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
     pub fn load(root:&Path)->Result<Self,String>{ensure_quality_config(root)?;read_settings(&root.join("config.ini"))}
 }
 fn read_settings(path:&Path)->Result<Settings,String>{let b=read_limited(path,16384)?;Settings::parse(std::str::from_utf8(&b).map_err(err)?)}
 pub fn ensure_quality_config(root:&Path)->Result<(),String>{
     let path=root.join("config.ini");if !path.exists(){
         let old=root.join("config.json");let q=if old.exists(){let v:Value=serde_json::from_slice(&read_limited(&old,16384)?).map_err(err)?;parse_quality(&v)?}else{0};
-        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\npanel_opacity = 75\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
+        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\nshow_prediction_debug = false\npanel_opacity = 75\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
     }Ok(())
 }
 fn read_quality(path:&Path)->Result<u8,String>{Ok(read_settings(path)?.quality)}

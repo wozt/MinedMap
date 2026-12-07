@@ -20,7 +20,46 @@ drawerTab.onclick=()=>{if(!pinCheck.checked)drawer.classList.toggle('open');sync
 drawer.onmouseenter=syncDrawer;
 drawer.onmouseleave=()=>{drawer.classList.remove('open');if(drawer.contains(document.activeElement))document.activeElement.blur();syncDrawer();};
 syncDrawer();
+
+// 0056: debug shows the real tile canvases. The display is zoomed out by
+// CSS only; physical tile level, world center and native-pixel math are unchanged.
+const debugCheck=document.getElementById('prediction-debug'),debugOption=document.getElementById('prediction-debug-option');
+const debugFrame=document.getElementById('prediction-frame'),debugHUD=document.getElementById('prediction-hud');
+let debugOn=false,debugPress=false,debugAllowed=false;
+const DEBUG_INSET=.30;
+function insideFrame(x,y,r){return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;}
+function debugPointer(e){const p=e.touches?.[0]||e.changedTouches?.[0]||e;return Number.isFinite(p.clientX)&&Number.isFinite(p.clientY)?p:null;}
+function stopDebugGrab(){debugPress=false;const d=map.dragging?._draggable;if(d&&(motion.active||d._moving||d._moved||L.Draggable._dragging===d))d.finishDrag(true);if(motion.active)endPrediction();}
+function setPredictionDebug(value){
+ value=Boolean(value&&debugAllowed);debugCheck.checked=value;if(debugOn===value)return;
+ if(debugOn&&debugPress)stopDebugGrab();else if(motion.active)endPrediction();
+ debugOn=value;debugPress=false;const center=map.getCenter(),zoom=map.getZoom();
+ document.querySelector('main').classList.toggle('prediction-debug',value);debugFrame.hidden=!value;debugHUD.hidden=!value;
+ map.invalidateSize({pan:false,animate:false});map.setView(center,zoom,{animate:false});
+ terrain.syncPrediction();update();
+}
+debugCheck.onchange=()=>setPredictionDebug(debugCheck.checked);
+function debugStart(e){if(!debugOn)return;const p=debugPointer(e);if(!p)return;if(e.type==='mousedown'&&e.button!==0)return;
+ if(!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){debugPress=false;e.preventDefault();e.stopImmediatePropagation();return;}debugPress=true;
+}
+function debugMove(e){if(!debugOn||(!debugPress&&!motion.active))return;const p=debugPointer(e);if(p&&!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){stopDebugGrab();if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();}}
+for(const type of ['mousedown','touchstart'])map.getContainer().addEventListener(type,debugStart,{capture:true,passive:false});
+for(const type of ['mousemove','touchmove','pointermove'])document.addEventListener(type,debugMove,{capture:true,passive:false});
+for(const type of ['mouseup','touchend','touchcancel','pointercancel'])document.addEventListener(type,()=>{debugPress=false;},true);
+window.addEventListener('blur',()=>{if(debugOn&&(debugPress||motion.active))stopDebugGrab();});
+function markDebugCell(layer,item){if(!debugOn){if(item.canvas.dataset.prefetch)delete item.canvas.dataset.prefetch;return;}
+ const rank=layer.rank(item.c);item.canvas.dataset.prefetch=['visible','margin','predicted','unused'][rank];
+ item.canvas.dataset.load=item.version!==null||item.fallback?'ready':item.pending!==null?'loading':'waiting';
+}
+function paintPredictionDebug(layer){if(!debugOn)return;let visible=0,margin=0,predicted=0,ready=0,loading=0;
+ for(const item of layer.cells.values()){markDebugCell(layer,item);const rank=layer.rank(item.c);if(rank===0)visible++;else if(rank===1)margin++;else if(rank===2){predicted++;if(item.version!==null||item.fallback)ready++;if(item.pending!==null)loading++;}}
+ const h=predictionHorizon(),[dx,dy]=motion.active?predictOffset(motion.vx,motion.vy,motion.ax,motion.ay,h):[0,0];
+ const f=n=>Math.round(n);const direction=Math.hypot(dx,dy)>0?Math.round((Math.atan2(dx,-dy)*180/Math.PI+360)%360)+'°':'—';
+ debugHUD.textContent=`PREDICTION DEBUG\nGrab: ${motion.active?'ACTIVE':'idle'}\nSpeed X/Z: ${f(motion.vx)} / ${f(motion.vy)} px/s\nAccel X/Z: ${f(motion.ax)} / ${f(motion.ay)} px/s²\nHorizon: ${f(h*1000)} ms · latency: ${f(latencyMs)} ms\nDirection: ${direction} · offset: ${(Math.hypot(dx,dy)/TILE).toFixed(2)} tiles\nVisible: ${visible} · margin: ${margin}\nPredicted: ${predicted} · ready: ${ready} · loading: ${loading}\nI/O: ${active}/8 · speculative: ${activePredicted}/2\nWhite: visible · blue: margin · yellow: predicted`;
+}
+
 function applyInterface(v){if(!v)return;
+ debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setPredictionDebug(false);
  enabledDimensions=v.show_dimensions.map(Boolean);const any=enabledDimensions.some(Boolean);
  for(const b of document.querySelectorAll('[data-dim]'))b.hidden=!enabledDimensions[dimensionIds.indexOf(b.dataset.dim)];
  document.getElementById('no-dimensions').hidden=any;
@@ -76,7 +115,14 @@ function predictedCells(range,dx,dy){
  }
  return [...found.values()].sort((a,b)=>a.step-b.step||a.dist-b.dist||a.y-b.y||a.x-b.x).slice(0,PREFETCH_MAX_CELLS);
 }
-function beginPrediction(){const z=terrain._tileZoom;motion={active:Number.isInteger(z),z,last:map.project(map.getCenter(),z),at:performance.now(),vx:0,vy:0,ax:0,ay:0};}
+
+function containsCell(range,c){return c.x>=range.min.x&&c.x<=range.max.x&&c.y>=range.min.y&&c.y<=range.max.y;}
+function expandRange(range,n){return {min:{x:range.min.x-n,y:range.min.y-n},max:{x:range.max.x+n,y:range.max.y+n}};}
+function shrinkPixelRange(range,inset){const x=(range.max.x-range.min.x)*inset,y=(range.max.y-range.min.y)*inset;return {min:{x:range.min.x+x,y:range.min.y+y},max:{x:range.max.x-x,y:range.max.y-y}};}
+function warmCells(range){const outer=expandRange(range,1),out=[];for(let y=outer.min.y;y<=outer.max.y;y++)for(let x=outer.min.x;x<=outer.max.x;x++)if(!containsCell(range,{x,y}))out.push({x,y});return out;}
+function predictionHorizon(){return Math.min(.9,Math.max(.25,(latencyMs+100)/1000));}
+
+function beginPrediction(){if(debugOn&&!debugPress)return;const z=terrain._tileZoom;motion={active:Number.isInteger(z),z,last:map.project(map.getCenter(),z),at:performance.now(),vx:0,vy:0,ax:0,ay:0};}
 function samplePrediction(){
  if(!motion.active||motion.z!==terrain._tileZoom)return;
  const now=performance.now(),dt=(now-motion.at)/1000;if(dt<.05)return;
@@ -87,16 +133,16 @@ function samplePrediction(){
  motion.ax=reversal?0:.3*(nx-motion.vx)/dt+.7*motion.ax;motion.ay=reversal?0:.3*(ny-motion.vy)/dt+.7*motion.ay;
  motion.vx=nx;motion.vy=ny;motion.last=p;motion.at=now;terrain.syncPrediction();
 }
-function endPrediction(){motion.active=false;motion.vx=motion.vy=motion.ax=motion.ay=0;terrain.syncPrediction();}
+function endPrediction(){motion.active=false;debugPress=false;motion.vx=motion.vy=motion.ax=motion.ay=0;terrain.syncPrediction();}
 
-// 0055: one priority queue for tile bitmaps and recursive child manifests.
-// A promoted prefetched cell is immediately eligible for visible priority.
+// 0056: one shared queue. Visible > permanent one-tile ring > grab prediction.
+// Both offscreen classes share the two speculative slots; at most eight I/O jobs.
 const jobs=[];let active=0,activePredicted=0;
 function pump(){
- for(let i=jobs.length-1;i>=0;i--)if(jobs[i].signal.aborted||jobs[i].priority()>1){const [j]=jobs.splice(i,1);j.reject(Error('obsolete'));}
+ for(let i=jobs.length-1;i>=0;i--)if(jobs[i].signal.aborted||jobs[i].priority()>2){const [j]=jobs.splice(i,1);j.reject(Error('obsolete'));}
  while(active<8&&jobs.length){
-  let i=jobs.findIndex(j=>j.priority()===0);if(i<0){if(activePredicted>=PREFETCH_CONCURRENCY)return;i=jobs.findIndex(j=>j.priority()===1);if(i<0)return;}
-  const [j]=jobs.splice(i,1),pred=j.priority()===1;active++;if(pred)activePredicted++;
+  let i=jobs.findIndex(j=>j.priority()===0);if(i<0){if(activePredicted>=PREFETCH_CONCURRENCY)return;i=jobs.findIndex(j=>j.priority()===1);if(i<0)i=jobs.findIndex(j=>j.priority()===2);if(i<0)return;}
+  const [j]=jobs.splice(i,1),pred=j.priority()>0;active++;if(pred)activePredicted++;
   const controller=new AbortController(),abort=()=>controller.abort(),start=performance.now();
   j.signal.addEventListener('abort',abort,{once:true});const timer=setTimeout(abort,20000);
   Promise.resolve().then(()=>j.run(controller.signal)).then(result=>{
@@ -110,6 +156,8 @@ function fetchTile(url,signal,priority){return queueIO(s=>browserBitmap(url,s),s
 function fetchChildren(url,signal,priority){return queueIO(async s=>{const r=await fetch(url,{signal:s,cache:'no-store'});if(!r.ok)throw Error(r.status);return (await r.json()).children;},signal,priority);}
 function cancel(item){item.controller?.abort();item.controller=null;item.pending=null;}
 function clearCell(item){cancel(item);item.canvas.getContext('2d').clearRect(0,0,TILE,TILE);item.version=null;item.fallback=false;item.fallbackKey=null;item.nativeVersion=null;item.rootOpaque=false;}
+let refillTimer=null;
+function schedulePrefetchRefill(){if(refillTimer!==null)return;refillTimer=setTimeout(()=>{refillTimer=null;update();},100);}
 
 // 0055: breadth-first sparse recursion. A published tile is not a full mask.
 function fallbackRect(level,c,childLevel,x,z){const factor=2**(level-childLevel),side=TILE/factor;return [(x-c.x*factor)*side,(z-c.y*factor)*side,side,side];}
@@ -130,7 +178,7 @@ function requestCell(layer,item,d,lit,revision,subtree){
  if(item.rootOpaque&&item.nativeVersion===nativeVersion){item.version=version;return;}
  const controller=new AbortController(),signal=controller.signal;item.controller=controller;item.pending=version;
  const valid=()=>!signal.aborted&&terrain===layer&&dim===d&&light.checked===lit&&layer.cells.get(layer.key(c))===item&&item.controller===controller&&layer.isWanted(c);
- const priority=()=>!valid()?2:layer.isVisible(c)?0:1;
+ const priority=()=>!valid()?3:layer.isVisible(c)?0:layer.rank(c);
  (async()=>{let scratch=null,source=null;try{
   scratch=document.createElement('canvas');scratch.width=scratch.height=TILE;
   const ctx=scratch.getContext('2d',{willReadFrequently:true});ctx.imageSmoothingEnabled=false;
@@ -148,52 +196,60 @@ function requestCell(layer,item,d,lit,revision,subtree){
      if(b){const sc=source.getContext('2d');sc.imageSmoothingEnabled=false;sc.globalCompositeOperation='source-over';sc.globalAlpha=1;sc.clearRect(0,0,TILE,TILE);sc.drawImage(a,0,0,TILE,TILE);sc.globalCompositeOperation='source-atop';sc.globalAlpha=.75;sc.drawImage(b,0,0,TILE,TILE);sc.globalAlpha=1;sc.globalCompositeOperation='source-over';img=source;}
      // Coarser/target pixels already painted win; descendants only fill gaps.
      ctx.globalCompositeOperation='destination-over';ctx.drawImage(img,...r);ctx.globalCompositeOperation='source-over';
-     const dest=canvas.getContext('2d');dest.imageSmoothingEnabled=false;dest.drawImage(scratch,...r,...r);item.fallback=true;
+     const dest=canvas.getContext('2d');dest.imageSmoothingEnabled=false;dest.drawImage(scratch,...r,...r);item.fallback=true;markDebugCell(layer,item);
     }finally{a?.close();b?.close();}
    }
   });
-  if(valid()&&result.complete){const dest=canvas.getContext('2d');dest.clearRect(0,0,TILE,TILE);dest.drawImage(scratch,0,0);item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;}
- }catch(e){}finally{if(scratch){scratch.width=0;scratch.height=0;}if(source){source.width=0;source.height=0;}if(item.controller===controller){item.pending=null;item.controller=null;}}})();
+  if(valid()&&result.complete){const dest=canvas.getContext('2d');dest.clearRect(0,0,TILE,TILE);dest.drawImage(scratch,0,0);item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;if(!layer.isVisible(c))schedulePrefetchRefill();}
+ }catch(e){}finally{if(scratch){scratch.width=0;scratch.height=0;}if(source){source.width=0;source.height=0;}if(item.controller===controller){item.pending=null;item.controller=null;markDebugCell(layer,item);}}})();
 }
 const dimensionCounts=new Map();
 const Terrain=L.GridLayer.extend({
- initialize(options){L.GridLayer.prototype.initialize.call(this,options);this.cells=new Map();this.predictWanted=new Set();this.on('tileunload',e=>{const k=this.key(e.coords),item=this.cells.get(k);if(item?.canvas===e.tile){cancel(item);item.canvas.width=0;item.canvas.height=0;this.cells.delete(k);}});},
+ initialize(options){L.GridLayer.prototype.initialize.call(this,options);this.cells=new Map();this.predictWanted=new Set();this.marginWanted=new Set();this.disposing=false;this.on('tileunload',e=>{const k=this.key(e.coords),item=this.cells.get(k);if(item?.canvas===e.tile){if(!this.disposing&&this.isWanted(item.c)){item.attached=false;return;}cancel(item);item.canvas.width=0;item.canvas.height=0;this.cells.delete(k);}});},
+ onRemove(m){this.disposing=true;try{L.GridLayer.prototype.onRemove.call(this,m);}finally{for(const item of this.cells.values()){cancel(item);item.canvas.width=0;item.canvas.height=0;}this.cells.clear();this.marginWanted.clear();this.predictWanted.clear();}},
  getEvents(){const e=L.GridLayer.prototype.getEvents.call(this);delete e.viewprereset;return e;},
  // Keep the 0050 virtual half-step grid and transition snapshots.
  _setView(center,zoom,noPrune,noUpdate){const z=nativeZoom(zoom,this._tileZoom);const sources=Number.isInteger(this._tileZoom)&&z!==this._tileZoom?captureTransition(this,center):[];this.transition=sources;try{L.GridLayer.prototype._setView.call(this,center,z,noPrune,noUpdate);this._setZoomTransforms(center,zoom);if(sources.length){for(const item of this.cells.values()){if(item.c.z===z&&item.attached&&!item.version&&!item.fallback)item.fallback=paintTransition(sources,item.c,item.canvas);}}}finally{this.transition=null;releaseTransition(sources);}},
  key(c){return `${c.z}/${c.x}/${c.y}`;},
- viewport(){return this._pxBoundsToTileRange(this._getTiledPixelBounds(map.getCenter()));},
- isVisible(c){return c.z===this._tileZoom&&this.viewport().contains(L.point(c.x,c.y));},
- isWanted(c){return c.z===this._tileZoom&&(this.isVisible(c)||(motion.active&&this.predictWanted.has(this.key(c))));},
+ viewport(){const bounds=this._getTiledPixelBounds(map.getCenter());if(!debugOn)return this._pxBoundsToTileRange(bounds);const r=shrinkPixelRange(bounds,DEBUG_INSET);return this._pxBoundsToTileRange(L.bounds(L.point(r.min.x,r.min.y),L.point(r.max.x,r.max.y)));},
+ isVisible(c){return c.z===this._tileZoom&&containsCell(this.viewport(),c);},
+ rank(c){if(this.disposing||!enabledDimensions.some(Boolean)||c.z!==this._tileZoom)return 3;if(this.isVisible(c))return 0;if(containsCell(expandRange(this.viewport(),1),c))return 1;if(motion.active&&motion.z===c.z&&this.predictWanted.has(this.key(c)))return 2;return 3;},
+ isWanted(c){return this.rank(c)<3;},
  makeCell(c,attached){const canvas=document.createElement('canvas');canvas.width=canvas.height=TILE;canvas.style.imageRendering='pixelated';const fallback=attached&&paintTransition(this.transition||[],c,canvas);const item={canvas,c,attached,version:null,nativeVersion:null,rootOpaque:false,pending:null,controller:null,fallback,fallbackKey:null};this.cells.set(this.key(c),item);return item;},
  createTile(c){const old=this.cells.get(this.key(c));if(old&&!old.attached){old.attached=true;old.c=c;return old.canvas;}if(old){cancel(old);old.canvas.width=0;old.canvas.height=0;}return this.makeCell(c,true).canvas;},
  syncPrediction(){
-  const z=this._tileZoom;if(!Number.isInteger(z))return;
-  const wanted=new Set();if(motion.active&&motion.z===z&&enabledDimensions.some(Boolean)){
-   const h=Math.min(.9,Math.max(.25,(latencyMs+100)/1000)),[dx,dy]=predictOffset(motion.vx,motion.vy,motion.ax,motion.ay,h);
-   for(const p of predictedCells(this.viewport(),dx,dy)){const c=L.point(p.x,p.y);c.z=z;const k=this.key(c);wanted.add(k);if(!this.cells.has(k))this.makeCell(c,false);}
+  const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;
+  const margin=new Set(),wanted=new Set();if(enabledDimensions.some(Boolean)){
+   const range=this.viewport();
+   for(const p of warmCells(range)){const c=L.point(p.x,p.y);c.z=z;const k=this.key(c);margin.add(k);if(!this.cells.has(k))this.makeCell(c,false);}
+   if(motion.active&&motion.z===z){const [dx,dy]=predictOffset(motion.vx,motion.vy,motion.ax,motion.ay,predictionHorizon());
+    // Predict beyond, not instead of, the one-tile warm ring.
+    for(const p of predictedCells(expandRange(range,1),dx,dy)){const c=L.point(p.x,p.y);c.z=z;const k=this.key(c);wanted.add(k);if(!this.cells.has(k))this.makeCell(c,false);}
+   }
   }
-  this.predictWanted=wanted;
+  this.marginWanted=margin;this.predictWanted=wanted;
   for(const [k,item] of this.cells){if(this.isWanted(item.c))continue;if(!item.attached){cancel(item);item.canvas.width=0;item.canvas.height=0;this.cells.delete(k);}else if(item.pending!==null||item.version!==null||item.fallback)clearCell(item);}
-  pump();
+  pump();paintPredictionDebug(this);
  },
  async refresh(dimension){
-  const z=this._tileZoom;if(!Number.isInteger(z))return;this.syncPrediction();
+  const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;this.syncPrediction();
   const cells=[...this.cells.values()].filter(v=>this.isWanted(v.c));if(!cells.length)return;const level=4-z;
   const xs=cells.map(v=>v.c.x),zs=cells.map(v=>v.c.y);const data=await json(`/zoom-index/${dimension}/${level}/${Math.min(...xs)}/${Math.min(...zs)}/${Math.max(...xs)}/${Math.max(...zs)}.json`);
   if(this!==terrain||dimension!==dim||z!==this._tileZoom||data.limited)return;
-  // Includes absent roots whose subtrees have data, and revisions under partial roots.
   const coverage=new Map((data.coverage||[]).map(([x,z,token,rev])=>[`${x}/${z}`,{token,rev}]));const lit=light.checked;
-  cells.sort((a,b)=>Number(!this.isVisible(a.c))-Number(!this.isVisible(b.c)));
+  const range=this.viewport(),cx=(range.min.x+range.max.x)/2,cy=(range.min.y+range.max.y)/2;
+  const dist=c=>Math.hypot(c.x-cx,c.y-cy);
+  cells.sort((a,b)=>this.rank(a.c)-this.rank(b.c)||dist(a.c)-dist(b.c));
   let speculative=[...this.cells.values()].filter(v=>v.pending!==null&&!this.isVisible(v.c)).length;
   for(const item of cells){const {c}=item;if(this.cells.get(this.key(c))!==item||!this.isWanted(c))continue;
    const info=coverage.get(`${c.x}/${c.y}`);if(!info){if(item.pending!==null||item.version!==null||item.fallback)clearCell(item);continue;}
    const pred=!this.isVisible(c);if(pred&&speculative>=PREFETCH_CONCURRENCY)continue;
    const was=item.pending;requestCell(this,item,dimension,lit,info.rev,info.token);if(pred&&was===null&&item.pending!==null)speculative++;
   }
+  paintPredictionDebug(this);
  }
 });
-function newLayer(){return new Terrain({tileSize:TILE,maxNativeZoom:NATIVE_MAX,minNativeZoom:NATIVE_MIN,minZoom:NATIVE_MIN,maxZoom:DISPLAY_MAX,keepBuffer:0,updateWhenIdle:false,updateInterval:100,updateWhenZooming:true,noWrap:true}).addTo(map);}
+function newLayer(){return new Terrain({tileSize:TILE,maxNativeZoom:NATIVE_MAX,minNativeZoom:NATIVE_MIN,minZoom:NATIVE_MIN,maxZoom:DISPLAY_MAX,keepBuffer:1,updateWhenIdle:false,updateInterval:100,updateWhenZooming:true,noWrap:true}).addTo(map);}
 let terrain=newLayer();
 function center(){const d=latest?.dimensions?.find(d=>d.id===dim);if(d?.center){map.setView([-d.center[1]*16-8,d.center[0]*16+8],0,{animate:false});return true;}return false;}
 function select(next){if(dim===next||!enabledDimensions[dimensionIds.indexOf(next)])return;endPrediction();views.set(dim,[map.getCenter(),map.getZoom()]);for(const item of terrain.cells.values())cancel(item);dim=next;map.removeLayer(terrain);terrain=newLayer();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],0);initial=!old&&!latest?.dimensions?.find(d=>d.id===dim)?.center;lastHover='';hover=null;document.getElementById('biome').textContent='Biome: —';document.getElementById('footer-dim').textContent=dim;updatePlayers(latest?.players||[]);update();}
@@ -205,7 +261,7 @@ function updatePlayers(players){const wanted=new Set();for(const p of players){i
 map.on('mousemove',e=>{const x=Math.floor(e.latlng.lng),z=Math.floor(-e.latlng.lat);hover={x,z,dim};document.getElementById('coords').textContent=`X: ${x} Z: ${z}`;});
 map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').textContent='Biome: —';});
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{const next=await json('/status.json');if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0055')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;}finally{busy=false;if(needsUpdate){needsUpdate=false;queueMicrotask(update);}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{const next=await json('/status.json');if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0056')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;}finally{busy=false;if(needsUpdate){needsUpdate=false;queueMicrotask(update);}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragstart',beginPrediction);map.on('drag',samplePrediction);map.on('dragend zoomstart',endPrediction);
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;update();},100);});
