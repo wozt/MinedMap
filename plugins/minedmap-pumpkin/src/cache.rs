@@ -28,11 +28,12 @@ impl RegionKey{
     fn from_filename(dim:usize,name:&str)->Option<Self>{let stem=name.strip_suffix(".mmr")?;let (x,z)=stem.split_once('_')?;let (x,z)=(x.parse::<i32>().ok()?,z.parse::<i32>().ok()?);if x.unsigned_abs()>58594||z.unsigned_abs()>58594{return None;}Some(Self{dim,x,z})}
 }
 #[derive(Clone,Copy,Default)]
-struct Entry{offset:u32,len:u32,revision:u32}
-struct RegionInfo{entries:Box<[Entry;1024]>,end:u32,live:u32,count:usize,revision:u32}
+struct Entry{offset:u32,len:u32,revision:u32,checksum:u64}
+struct RegionInfo{entries:Box<[Entry;1024]>,end:u32,live:u32,count:usize,revision:u32,fingerprint:u64}
+fn entry_fingerprint(slot:usize,e:Entry)->u64{let mut b=[0u8;14];b[..2].copy_from_slice(&(slot as u16).to_be_bytes());b[2..6].copy_from_slice(&e.len.to_be_bytes());b[6..].copy_from_slice(&e.checksum.to_be_bytes());xxh64(&b,0x003401)}
 impl RegionInfo{
-    fn empty()->Self{Self{entries:Box::new([Entry::default();1024]),end:8,live:0,count:0,revision:0}}
-    fn put(&mut self,slot:usize,entry:Entry){let old=self.entries[slot];if old.offset==0{self.count+=1;}else{self.live-=HEADER+old.len;}self.live+=HEADER+entry.len;self.entries[slot]=entry;self.revision=self.revision.max(entry.revision);}
+    fn empty()->Self{Self{entries:Box::new([Entry::default();1024]),end:8,live:0,count:0,revision:0,fingerprint:0}}
+    fn put(&mut self,slot:usize,entry:Entry){let old=self.entries[slot];if old.offset==0{self.count+=1;}else{self.live-=HEADER+old.len;self.fingerprint^=entry_fingerprint(slot,old);}self.fingerprint^=entry_fingerprint(slot,entry);self.live+=HEADER+entry.len;self.entries[slot]=entry;self.revision=self.revision.max(entry.revision);}
     fn scan(path:&Path)->Result<Self,String>{
         let file=fs::File::open(path).map_err(err)?;let size=file.metadata().map_err(err)?.len();if size<8||size>u64::from(MAX_ARCHIVE){return Err(format!("Invalid region archive size: {}",path.display()));}
         let mut reader=BufReader::new(file);let mut magic=[0;8];reader.read_exact(&mut magic).map_err(err)?;if &magic!=MAGIC{return Err(format!("Unknown region archive: {}",path.display()));}
@@ -40,7 +41,7 @@ impl RegionInfo{
         while u64::from(info.end)+u64::from(HEADER)<=size{
             let mut h=[0;HEADER as usize];reader.read_exact(&mut h).map_err(err)?;let slot=u16::from_be_bytes([h[0],h[1]]) as usize;let len=u32::from_be_bytes(h[2..6].try_into().unwrap());
             if slot>=1024||len==0||len as usize>MAX_RECORD||u64::from(info.end)+u64::from(HEADER)+u64::from(len)>size{break;}
-            info.put(slot,Entry{offset:info.end,len,revision:1});info.end+=HEADER+len;reader.seek_relative(i64::from(len)).map_err(err)?;
+            info.put(slot,Entry{offset:info.end,len,revision:1,checksum:u64::from_be_bytes(h[6..14].try_into().unwrap())});info.end+=HEADER+len;reader.seek_relative(i64::from(len)).map_err(err)?;
         }
         if u64::from(info.end)!=size{tracing::warn!("MinedMap: ignoring incomplete region-cache tail {}",path.display());}
         Ok(info)
@@ -109,7 +110,7 @@ impl Cache{
         let info=self.regions.get_mut(&rk).ok_or("Missing region index")?;if info.end.saturating_add(extra)>MAX_ARCHIVE{return Err("Region archive size limit reached".into());}
         let mut file=fs::OpenOptions::new().read(true).write(true).open(&path).map_err(err)?;let len=file.metadata().map_err(err)?.len();if len<u64::from(info.end){return Err("Region cache modified outside plugin".into());}if len!=u64::from(info.end){file.set_len(u64::from(info.end)).map_err(err)?;}
         file.seek(SeekFrom::Start(u64::from(info.end))).map_err(err)?;file.write_all(&record(slot,&bytes)).map_err(err)?;file.flush().map_err(err)?;
-        self.revision=self.revision.saturating_add(1);info.put(slot,Entry{offset:info.end,len:bytes.len() as u32,revision:self.revision});info.end+=extra;self.legacy.remove(&k);Ok(())
+        self.revision=self.revision.saturating_add(1);info.put(slot,Entry{offset:info.end,len:bytes.len() as u32,revision:self.revision,checksum:xxh64(&bytes,0)});info.end+=extra;self.legacy.remove(&k);Ok(())
     }
     /// Move at most one old tile per call, deleting the source only after the new record is readable.
     pub fn migrate_one(&mut self){let Some(k)=self.legacy.iter().next().copied() else{return;};let result=(||->Result<(),String>{let raw=self.raw(k).ok_or("Cannot read legacy tile")?;let (map,light,grid)=split(&raw).ok_or("Invalid legacy tile")?;let biomes=if grid.is_empty(){vec![String::new();256]}else{serde_json::from_slice::<Vec<String>>(grid).map_err(err)?};self.save(k,map,light,&biomes)?;let new=self.raw(k).ok_or("Cannot verify migrated tile")?;let (a,b,_)=split(&new).ok_or("Invalid migrated tile")?;if a!=map||b!=light{return Err("Migrated tile differs".into());}fs::OpenOptions::new().write(true).open(self.path(k.region())).map_err(err)?.sync_all().map_err(err)?;fs::remove_file(self.legacy_path(k)).map_err(err)?;Ok(())})();if let Err(e)=result{self.legacy.remove(&k);tracing::warn!("MinedMap legacy cache migration {:?}: {e}; source retained",k);}}

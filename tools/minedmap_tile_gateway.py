@@ -56,20 +56,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not head and not unchanged: self.wfile.write(body)
             return
-        # Missing composites are requested from WASM; never expose arbitrary upstream paths.
-        conn=http.client.HTTPConnection(self.server.upstream.hostname,self.server.upstream.port,timeout=4)
-        try:
-            conn.request('GET',path)
-            r=conn.getresponse(); body=r.read(MAX_BYTES+1)
-            if len(body)>MAX_BYTES: raise ValueError('oversize upstream')
-            self.send_response(r.status)
-            self.send_header('Content-Type',r.getheader('Content-Type','text/plain'))
-            self.send_header('Cache-Control','no-store')
-            self.send_header('Content-Length',str(len(body)))
-            self.end_headers()
-            if not head: self.wfile.write(body)
-        except (OSError,http.client.HTTPException,ValueError): self.send_error(503)
-        finally: conn.close()
+        self.send_error(404, "Tile not ready")
     def log_message(self, fmt,*args):
         if len(args)>1 and str(args[1]).startswith('5'): super().log_message(fmt,*args)
 

@@ -203,7 +203,7 @@ impl Capture {
             let start=std::time::Instant::now();let mut finished=false;let before=job.regions_done;
             for _ in 0..self.offline_budget{if job.step(self.cache.as_mut().expect("cache initialized"),&self.blocks,&self.biomes,self.nether_y,&self.atlas){finished=true;break;}if start.elapsed()>=std::time::Duration::from_millis(self.offline_ms){break;}}
             let changed=job.regions_done!=before;
-            if finished{let mut status=job.status();status["result"]=serde_json::json!(if job.errors==0{"complete"}else{"complete_with_errors"});tracing::info!("MinedMap offline render finished: {status}");self.last_offline=Some(status);self.offline=None;self.forget_job();self.rate=0.0;self.rate_sample=None;self.attempted.clear();self.status="idle";}else if changed||self.tick%100==0{self.persist_job();}
+            if finished{let mut status=job.status();status["result"]=serde_json::json!(if job.errors==0{"complete"}else{"complete_with_errors"});tracing::info!("MinedMap offline render finished: {status}");let mut report=job.failure_report();report["status"]=status.clone();if let Err(e)=self.atomic_json("render-result.json",&report){tracing::warn!("MinedMap result persistence: {e}");}self.last_offline=Some(status);self.offline=None;self.forget_job();self.rate=0.0;self.rate_sample=None;self.attempted.clear();self.status="idle";}else if changed||self.tick%100==0{self.persist_job();}
             return;
         }
         if self.tick%20==1 || self.queue.is_empty() && self.work.is_none() && self.tick%20==0 {self.refresh_queue(&server);}
