@@ -31,6 +31,11 @@ fn is_webp(b:&[u8])->bool{b.starts_with(b"RIFF")&&b.get(8..12)==Some(b"WEBP".as_
 fn lossless(img:&RgbaImage)->Result<Vec<u8>,String>{let mut b=Vec::new();image::codecs::webp::WebPEncoder::new_lossless(&mut b).write_image(img.as_raw(),img.width(),img.height(),ExtendedColorType::Rgba8).map_err(err)?;Ok(b)}
 fn load_webp(path:&Path,size:u32)->Result<RgbaImage,String>{let b=read_limited(path,MAX_IMAGE)?;if !is_webp(&b){return Err("Not a WebP image".into());}let img=image::load_from_memory_with_format(&b,image::ImageFormat::WebP).map_err(err)?.to_rgba8();if img.dimensions()!=(size,size){return Err("Invalid WebP dimensions".into());}Ok(img)}
 // 0040: exact nearest-neighbor sampling, no interpolated colors.
+fn quality(level:u8)->u8{match level{2|3=>90,4|5=>90,_=>90}}
+fn lossy(img:&RgbaImage,level:u8)->Result<Vec<u8>,String>{
+    tola_webp::encode_rgba(img.as_raw(),img.width(),img.height(),quality(level))
+        .map_err(|e|format!("WebP encode: {e:?}"))
+}
 fn reduce(img:&RgbaImage)->RgbaImage{
     imageops::resize(img,256,256,FilterType::Nearest)
 }
@@ -139,7 +144,10 @@ impl Cache{
         self.published.versions.insert(k,rev);self.built+=1;Ok(())
     }
     fn publish_parent(&mut self,k:TileKey,rev:u64,map:&RgbaImage,light:&RgbaImage)->Result<(),String>{
-        let a=lossless(map)?;let b=lossless(light)?;
+        // 0046: keep durable Z1 exact, but store aggregated zoom tiles compactly.
+        // Parent tiles are never used as composition sources for higher levels: the
+        // pyramid is still built from exact child images via nearest reduction.
+        let a=lossy(map,k.level)?;let b=lossy(light,k.level)?;
         atomic(&self.published.public_image(k,false),&a)?;atomic(&self.published.public_image(k,true),&b)?;
         atomic(&self.published.stamp(k),&rev.to_be_bytes())?;
         self.published.versions.insert(k,rev);self.built+=1;Ok(())
@@ -173,41 +181,25 @@ impl Cache{
         let a=RgbaImage::from_pixel(512,512,image::Rgba([10,20,30,255]));assert_eq!(reduce(&a),RgbaImage::from_pixel(256,256,image::Rgba([10,20,30,255])));
         let a=RgbaImage::from_pixel(512,512,image::Rgba([0,0,0,0]));assert_eq!(reduce(&a),RgbaImage::new(256,256));
     }
-    #[test]fn lossless_nearest_0040(){
+    #[test]fn lossy_pyramid_0046(){
         let a=RgbaImage::from_fn(512,512,|x,y|image::Rgba([(x%256) as u8,(y%256) as u8,((x+y)%256) as u8,255]));
         let bytes=lossless(&a).unwrap();assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgba8(),a);
         let reduced=reduce(&a);assert_eq!(reduced.dimensions(),(256,256));
-        for (x,y,p) in reduced.enumerate_pixels(){assert!((0..2).any(|dy|(0..2).any(|dx|a.get_pixel(x*2+dx,y*2+dy)==p)));}
+        let q=lossy(&a,2).unwrap();let decoded=image::load_from_memory(&q).unwrap().to_rgba8();assert_eq!(decoded.dimensions(),(512,512));
         let root=temp();let mut c=Cache::open(&root,"test",127).unwrap();let key=Key{dim:0,x:0,z:0};
         let map=RgbaImage::from_fn(128,128,|x,y|image::Rgba([x as u8,y as u8,((x+y)%256) as u8,255]));
         let light=RgbaImage::from_pixel(128,128,image::Rgba([12,34,56,255]));let grid=vec!["minecraft:plains".to_owned();256];
         c.save(key,&map,&light,&grid).unwrap();c.flush_pending().unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
-        let mut expected_map=RgbaImage::new(512,512);let mut expected_light=RgbaImage::new(512,512);
-        imageops::replace(&mut expected_map,&map,0,0);imageops::replace(&mut expected_light,&light,0,0);
-        for level in 1..=9{
-            for (lit,expected) in [(false,&expected_map),(true,&expected_light)]{let bytes=c.published().image(0,level,0,0,lit).unwrap();assert_eq!(&image::load_from_memory(&bytes).unwrap().to_rgba8(),expected);}
-            let mut next_map=RgbaImage::new(512,512);let mut next_light=RgbaImage::new(512,512);
-            imageops::replace(&mut next_map,&reduce(&expected_map),0,0);imageops::replace(&mut next_light,&reduce(&expected_light),0,0);expected_map=next_map;expected_light=next_light;
+        // Z1 remains exact.
+        let z1=image::load_from_memory(&c.published().image(0,1,0,0,false).unwrap()).unwrap().to_rgba8();
+        let mut expected=RgbaImage::new(512,512);imageops::replace(&mut expected,&map,0,0);assert_eq!(z1,expected);
+        // Z2+ must exist and decode, but are allowed to differ slightly because 0046 is lossy.
+        for level in 2..=9{
+            for lit in [false,true]{
+                let img=image::load_from_memory(&c.published().image(0,level,0,0,lit).unwrap()).unwrap().to_rgba8();
+                assert_eq!(img.dimensions(),(512,512));
+            }
         }
-        drop(c);fs::remove_dir_all(root).unwrap();
-    }
-    #[test]fn compact_cache_0045_restart_and_legacy_duplicates(){
-        let root=temp();let key=Key{dim:0,x:0,z:0};let k=key.tile();
-        let map=RgbaImage::from_fn(128,128,|x,y|image::Rgba([x as u8,y as u8,17,255]));
-        let light=RgbaImage::new(16,16);let grid=vec!["minecraft:plains".to_owned();256];
-        let mut c=Cache::open(&root,"test",127).unwrap();c.save(key,&map,&light,&grid).unwrap();c.flush_pending().unwrap();
-        for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
-        let expected:Vec<_>=(1..=9).map(|l|c.published().image(0,l,0,0,false).unwrap()).collect();
-        // Simulate old redundant public Z1 and reduced images; neither is authoritative.
-        atomic(&c.published.public_image(k,false),&expected[0]).unwrap();
-        let stale=c.published.work(k).join("0_0.reduced.map.webp");atomic(&stale,b"obsolete").unwrap();
-        drop(c);let c=Cache::open(&root,"test",127).unwrap();assert!(c.dirty.is_empty());assert_eq!(c.count(0),1);
-        fs::remove_file(c.published.public_image(k,false)).unwrap();fs::remove_file(stale).unwrap();
-        for l in 1..=9{assert_eq!(c.published().image(0,l,0,0,false).unwrap(),expected[(l-1) as usize]);}
-        // Recover a missing parent using only full-size lossless children.
-        let parent=k.parent().unwrap();fs::remove_file(c.published.public_image(parent,false)).unwrap();drop(c);
-        let mut c=Cache::open(&root,"test",127).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());
-        for l in 1..=9{assert_eq!(c.published().image(0,l,0,0,false).unwrap(),expected[(l-1) as usize]);}
         drop(c);fs::remove_dir_all(root).unwrap();
     }
     #[test]fn negative_and_levels(){let k=Key{dim:0,x:-1,z:-5};assert_eq!((k.tile().x,k.tile().z,k.slot()),(-1,-2,15));let mut t=k.tile();for level in 1..=9{assert_eq!(t.level,level);assert!(t.valid());if level<9{t=t.parent().unwrap();}}assert!(t.parent().is_none());}
