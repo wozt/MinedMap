@@ -1,10 +1,10 @@
 //! Bounded nonblocking HTTP/1.1 listener. No filesystem routes.
 use std::{io::{self, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}};
 
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 32;
 const MAX_HEADER: usize = 8192;
 const MAX_AGE: u64 = 1200;
-const WRITE_BUDGET: usize = 65536;
+const WRITE_BUDGET: usize = 262144;
 
 pub struct Response {
     status: &'static str,
@@ -19,7 +19,8 @@ impl Response {
         Self::new(status, "text/plain; charset=utf-8", body.as_bytes())
     }
     fn encode(self, head: bool) -> Vec<u8> {
-        let mut bytes = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n", self.status, self.mime, self.body.len()).into_bytes();
+        let cache = if self.status == "200 OK" && self.mime.starts_with("image/") { "public, max-age=15" } else { "no-store" };
+        let mut bytes = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n", self.status, self.mime, self.body.len(), cache).into_bytes();
         if !head { bytes.extend_from_slice(&self.body); }
         bytes
     }
@@ -90,9 +91,8 @@ impl HttpServer {
     pub fn poll(&mut self, mut route: impl FnMut(&str) -> Response) {
         self.tick = self.tick.saturating_add(1);
         let now = self.tick;
-        self.clients.retain_mut(|client| client.step(now, &mut route));
         // Bound accepts, allocations and bytes per tick; never wait for clients.
-        for _ in 0..2 {
+        for _ in 0..12 {
             if self.clients.len() >= MAX_CLIENTS { break; }
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -104,6 +104,7 @@ impl HttpServer {
                 Err(e) => { tracing::warn!("MinedMap HTTP accept: {e}"); break; }
             }
         }
+        self.clients.retain_mut(|client| client.step(now, &mut route));
     }
 }
 

@@ -31,7 +31,7 @@ impl ZoomKey{
 }
 // ZOOM_QUALITY_0033_1: lossless intermediate RGBA
 struct Tile{source:u32,version:String,map:Vec<u8>,light:Vec<u8>,used:u64,rgba:Option<(RgbaImage,RgbaImage)>}
-#[derive(Default)]pub(super) struct Pyramid{tiles:BTreeMap<ZoomKey,Tile>,queue:VecDeque<ZoomKey>,clock:u64, built:u64, errors:u64, last_error:Option<String>}
+#[derive(Default)]pub(super) struct Pyramid{tiles:BTreeMap<ZoomKey,Tile>,queue:VecDeque<ZoomKey>,clock:u64, built:u64, errors:u64, last_error:Option<String>,warm_cursor:Option<(RegionKey,usize)>}
 fn source(cache:&Cache,k:ZoomKey)->u32{
     if !k.valid(){return 0;}let (x0,z0,x1,z1)=k.bounds();let mut rev=0;
     if k.level<=3{for z in z0..=z1{for x in x0..=x1{if let Some(e)=cache.entry(Key{dim:k.dim,x,z}){rev=rev.max(e.revision);}}}}
@@ -102,7 +102,15 @@ impl Pyramid{
         if !self.tiles.contains_key(&k)&&self.tiles.len()>=MAX_TILES{if let Some(old)=self.tiles.iter().filter(|(k,_)|!pinned.contains(*k)).min_by_key(|(_,t)|t.used).map(|(k,_)|*k){self.tiles.remove(&old);}}
         if let Err(e)=Self::persist_or_aggregate(cache,k,&map,&light){tracing::warn!("MinedMap zoom disk: {e}");}self.tiles.insert(k,Tile{source:rev,version,map,light,used:self.clock,rgba});Ok(())
     }
-    pub(super) fn step(&mut self,cache:&Cache){let Some(root)=self.queue.pop_front()else{return;};let mut pinned=BTreeSet::new();if let Some((k,rev))=self.next(cache,root,&mut pinned){match self.build(cache,k,rev,&pinned){Ok(())=>{self.built=self.built.saturating_add(1);if k!=root{self.queue.push_front(root);}},Err(e)=>{self.errors=self.errors.saturating_add(1);self.last_error=Some(e.clone());tracing::warn!("MinedMap pyramid: {e}");}}}}
+    fn warm_one(&mut self,cache:&Cache){
+        use std::ops::Bound::{Excluded,Unbounded};
+        let (r,i)=match self.warm_cursor{Some((r,i)) if i<21=>(r,i),Some((r,_))=>match cache.regions.range((Excluded(r),Unbounded)).next(){Some((&r,_))=>(r,0),None=>{self.warm_cursor=None;return;}},None=>match cache.regions.keys().next(){Some(&r)=>(r,0),None=>return}};
+        self.warm_cursor=Some((r,i+1));
+        let (level,n,j)=if i<16{(1,4,i)}else if i<20{(2,2,i-16)}else{(3,1,0)};
+        let k=ZoomKey{dim:r.dim,level,x:r.x*n+j as i32%n,z:r.z*n+j as i32/n};
+        if source(cache,k)!=0&&!Self::disk_path(cache,k).is_file()&&!self.tiles.contains_key(&k){self.enqueue(k);}
+    }
+    pub(super) fn step(&mut self,cache:&Cache){if self.queue.is_empty(){self.warm_one(cache);}let Some(root)=self.queue.pop_front()else{return;};let mut pinned=BTreeSet::new();if let Some((k,rev))=self.next(cache,root,&mut pinned){match self.build(cache,k,rev,&pinned){Ok(())=>{self.built=self.built.saturating_add(1);if k!=root{self.queue.push_front(root);}},Err(e)=>{self.errors=self.errors.saturating_add(1);self.last_error=Some(e.clone());tracing::warn!("MinedMap pyramid: {e}");}}}}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn negative_children(){let k=ZoomKey{dim:0,level:2,x:-1,z:-1};assert_eq!(k.bounds(),(-16,-16,-1,-1));assert_eq!(k.children()[3].bounds(),(-8,-8,-1,-1));}#[test]fn partial_tile(){let root=std::env::temp_dir().join(format!("mm-pyramid-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut cache=Cache::open(&root,"test",127).unwrap();let m=png(RgbaImage::from_pixel(16,16,image::Rgba([255,0,0,255]))).unwrap();let l=png(RgbaImage::new(16,16)).unwrap();cache.save(Key{dim:0,x:-1,z:-1},&m,&l,&vec![String::new();256]).unwrap();let mut p=Pyramid::default();let k=ZoomKey{dim:0,level:1,x:-1,z:-1};p.enqueue(k);for _ in 0..4{p.step(&cache);}let t=p.tiles.get(&k).unwrap();let img=image::load_from_memory(&t.map).unwrap().to_rgba8();assert_eq!(img.dimensions(),(256,256));let red=img.get_pixel(255,255).0;assert!(red[0]>220&&red[1]<40&&red[2]<40);assert_eq!(red[3],255);assert_eq!(img.get_pixel(0,0).0[3],0);fs::remove_dir_all(root).unwrap();}}
 
