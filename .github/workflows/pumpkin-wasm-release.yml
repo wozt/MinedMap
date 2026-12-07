@@ -49,6 +49,8 @@ jobs:
         run: node tools/test_minedmap_http_0059.js
       - name: Continuous priority and retention regression
         run: node tools/test_minedmap_continuous_0061.js
+      - name: Short native retention and authoritative alpha
+        run: node tools/test_minedmap_retention_0062.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

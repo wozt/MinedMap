@@ -1,0 +1,7 @@
+# 0062 — Short native retention and ghost tile cleanup
+
+The 0061 continuous I/O scheduler and HTTP limits are unchanged. Retain at most 16 formerly visible native tiles, within one native tile of the viewport, for less than 900 ms. Retention never schedules HTTP and retained elements are hidden/detached. Coarse ring history is not retained. Expiry is scheduled independently of movement. Leaflet's attached but discarded cells drop their pixel backing stores and restore them on reuse.
+
+An authoritative completed composition replaces the previous canvas instead of blending over provisional pixels. Confirmed empty native tiles mask overlapping coarse ring pixels with the map background and cannot be reseeded until coverage returns. Missing or limited index responses are not treated as authoritative. Existing request cancellation and controller identity guards remain active.
+
+Physical zoom changes synchronously hide old canvases, abort index and tile requests, unload old Leaflet tiles and rebuild the ring. Cross-level provisional snapshots are disabled; only exact matching ready canvases can be reused. Fractional zoom and physical zoom reproject the active ring immediately. No new INI options, no map/cache migration, no Rust rendering changes. Ring debug still shows retained native pixels in its overview. Browser integration, visual seams, and performance must be tested on a running map.

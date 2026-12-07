@@ -19,7 +19,7 @@ fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/j
 fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview-0061.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0062.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
         "/z1-atlas.bin"=>match capture.cache.as_ref(){Some(c)=>Response::new("200 OK","application/octet-stream",c.published().atlas_bytes()),None=>Response::text("503 Service Unavailable","Cache not ready")},
         "/z1-worker.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("z1-worker.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),

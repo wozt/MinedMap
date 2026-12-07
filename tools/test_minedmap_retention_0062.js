@@ -1,0 +1,38 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const s=fs.readFileSync(path.join(__dirname,'../plugins/minedmap-pumpkin/src/preview.js'),'utf8');
+function section(a,b){const i=s.indexOf(a),j=s.indexOf(b,i);assert.ok(i>=0&&j>i,a);return s.slice(i,j);}
+const helpers=new Function('const NATIVE_MIN=-5,TILE=512;'+section('let IO_LIMIT=','// 0058: visible first')+section('function cancel(item)','// 0055:')+section('const RETAIN_MS=','const dimensionCounts=')+';return {retainPixels,hideRetained,showWanted,discardAttached,commitPixels,confirmEmpty,RETAIN_MAX}')();
+const {retainPixels,hideRetained,showWanted,discardAttached,commitPixels,confirmEmpty,RETAIN_MAX}=helpers;
+const view={min:{x:-2,y:-2},max:{x:1,y:1}};
+let calls=[],removed=0,aborted=0;
+const ctx={clearRect(){calls.push('clear');},drawImage(){calls.push('draw');}};
+const make=(c,wasVisible=true)=>({c,wasVisible,canvas:{width:512,height:512,style:{},getContext:()=>ctx},version:'ready',fallback:true,pending:null,retiredAt:100,paintId:1,wrapper:{remove(){removed++;}}});
+const a=make({x:-3,y:0,z:1});
+assert.equal(RETAIN_MAX,16);assert.ok(retainPixels(a,view,1,999));assert.ok(!retainPixels(a,view,1,1000));
+assert.ok(!retainPixels(make({x:-4,y:0,z:1}),view,1,101));
+assert.ok(!retainPixels(make({x:-3,y:0,z:-1}),view,1,101));
+assert.ok(!retainPixels(make({x:-3,y:0,z:-5},false),view,-5,101)); // clamp: same-level ring is not native history
+assert.ok(!retainPixels(make({x:-1,y:0,z:1}),view,1,101));
+hideRetained(a);assert.equal(a.canvas.style.visibility,'hidden');assert.equal(a.wrapper,null);assert.equal(removed,1);assert.equal(a.canvas.width,512);
+showWanted(a);assert.equal(a.canvas.style.visibility,'');assert.equal(a.retiredAt,null);assert.equal(a.canvas.width,512);
+const b=make({x:0,y:0,z:1});b.provisional=true;
+commitPixels(b,{},true,true);assert.deepEqual(calls,['clear','draw']);assert.equal(b.canvas.style.backgroundColor,'#303030');
+calls=[];commitPixels(b,{},false,true);assert.deepEqual(calls,['clear','draw']);assert.equal(b.canvas.style.backgroundColor,'');
+calls=[];b.controller={abort(){aborted++;}};b.pending='stale';confirmEmpty(b,true);
+assert.equal(aborted,1);assert.equal(b.pending,null);assert.equal(b.version,null);assert.equal(b.fallback,false);assert.equal(b.empty,true);assert.equal(b.canvas.style.backgroundColor,'#303030');assert.deepEqual(calls,['clear']);
+calls=[];confirmEmpty(b,true);assert.deepEqual(calls,[]);
+discardAttached(b);assert.equal(b.canvas.width,0);assert.equal(b.canvas.style.visibility,'hidden');showWanted(b);assert.equal(b.canvas.width,512);assert.equal(b.canvas.style.visibility,'');
+assert.ok(s.includes('item.rootOpaque||item.empty||item.version!==null&&!item.nativeOnly'));
+assert.ok(s.includes('if(!info||!visible&&info.rev==null){confirmEmpty(item,visible)'));
+assert.ok(s.includes('item.controller===controller&&layer.isWanted(c)'));
+assert.ok(s.includes('this.scheduleRetention(item.retiredAt+RETAIN_MS)'));
+const zoomEvents=[];
+const L={GridLayer:{prototype:{_setView(center,z){zoomEvents.push('set:'+z);this._tileZoom=z;}}}};
+const setView=new Function('L','cancel','hideRetained','clearCell',`const nativeZoom=z=>z;return ({${section(' _setView(center,zoom,noPrune,noUpdate){',' key(c){')}})._setView`)(L,item=>{zoomEvents.push('cancel');item.pending=null;},item=>{zoomEvents.push('hide');item.canvas.style.visibility='hidden';},item=>{zoomEvents.push('clear');item.version=null;item.provisional=false;});
+const old=make({x:0,y:0,z:1});old.provisional=true;
+const layer={_tileZoom:1,lodWanted:new Map([['old',1]]),indexJobs:new Map([[1,{controller:{abort(){zoomEvents.push('abort');}}}]]),cells:new Map([['old',old]]),disposing:false,_removeAllTiles(){assert.ok(this.zoomSwitching);zoomEvents.push('unload');},_setZoomTransforms(){zoomEvents.push('transform');},syncRing(){assert.ok(!this.zoomSwitching);zoomEvents.push('sync');}};
+setView.call(layer,{},2,false,false);assert.deepEqual(zoomEvents,['abort','cancel','hide','clear','unload','set:2','transform','sync']);assert.equal(layer.indexJobs.size,0);assert.equal(layer.lodWanted.size,0);assert.equal(old.canvas.style.visibility,'hidden');
+zoomEvents.length=0;setView.call(layer,{},2,false,false);assert.deepEqual(zoomEvents,['set:2','transform','sync']);
+assert.ok(s.includes('if(this.zoomSwitching){hideRetained(item);return;}'));
+assert.ok(!s.includes('captureTransition(this,center)'));
+console.log('0062: native-only retention, hard expiry, hidden pixels, authoritative alpha, cancellation and physical zoom isolation passed');
