@@ -15,4 +15,11 @@ assert.deepEqual(plain(view({map_centers:[[Infinity,0]],map_zooms:[10]},'overwor
 assert.ok(src.includes('if(old)map.setView(...old);else if(!center())'));
 assert.ok(src.includes('if(initial&&center())initial=false;'));
 assert.ok(!src.includes('d.center[1]*16'));
-console.log('0066: independent browser views, defaults, bounds and session retention guards passed');
+const spawnCfg={...cfg,map_spawn:[true,false,true]};
+const spawns=[[-6152,-6584],[123,456],[7,-9]];
+assert.deepEqual(plain(view(spawnCfg,'overworld',spawns)),{center:[6584,-6152],zoom:0});
+assert.deepEqual(plain(view(spawnCfg,'the_nether',spawns)),{center:[400,300],zoom:-5});
+assert.deepEqual(plain(view(spawnCfg,'the_end',spawns)),{center:[9,7],zoom:4});
+assert.deepEqual(plain(view(spawnCfg,'the_end',[null,null,null])),{center:[-600,500],zoom:4});
+assert.ok(src.includes('configuredView(latest.interface,dim,latest.spawn_positions)'));
+console.log('0067: independent browser views, spawn overrides, fallback, zoom and session guards passed');

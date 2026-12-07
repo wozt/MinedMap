@@ -45,11 +45,11 @@ fn parse_quality(v:&Value)->Result<u8,String>{
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct Settings{
-    pub map_centers:[[i32;2];3],pub map_zooms:[u8;3],
+    pub map_centers:[[i32;2];3],pub map_zooms:[u8;3],pub map_spawn:[bool;3],
     pub quality:u8,pub nether_height:i32,pub show_dimensions:[bool;3],pub show_stats:bool,
     pub max_clients:usize,pub accept_per_cycle:usize,pub parallel_loads:usize,pub show_coordinates:bool,pub show_biome:bool,pub show_prediction_debug:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
 }
-impl Default for Settings{fn default()->Self{Self{map_centers:[[0,0];3],map_zooms:[4;3],quality:0,nether_height:75,max_clients:128,accept_per_cycle:32,parallel_loads:32,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,show_prediction_debug:false,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
+impl Default for Settings{fn default()->Self{Self{map_centers:[[0,0];3],map_zooms:[4;3],map_spawn:[false;3],quality:0,nether_height:75,max_clients:128,accept_per_cycle:32,parallel_loads:32,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,show_prediction_debug:false,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
 #[cfg(test)]
 #[test]
 fn prediction_debug_setting_0056(){
@@ -84,12 +84,15 @@ impl Settings{
                 ("map_center","overworld_x")=>v.map_centers[0][0]=number(-30000000,30000000)?,
                 ("map_center","overworld_z")=>v.map_centers[0][1]=number(-30000000,30000000)?,
                 ("map_center","overworld_zoom")=>v.map_zooms[0]=number(0,9)? as u8,
+                ("map_center","overworld_spawn")=>v.map_spawn[0]=boolean()?,
                 ("map_center","nether_x")=>v.map_centers[1][0]=number(-30000000,30000000)?,
                 ("map_center","nether_z")=>v.map_centers[1][1]=number(-30000000,30000000)?,
                 ("map_center","nether_zoom")=>v.map_zooms[1]=number(0,9)? as u8,
+                ("map_center","nether_spawn")=>v.map_spawn[1]=boolean()?,
                 ("map_center","end_x")=>v.map_centers[2][0]=number(-30000000,30000000)?,
                 ("map_center","end_z")=>v.map_centers[2][1]=number(-30000000,30000000)?,
                 ("map_center","end_zoom")=>v.map_zooms[2]=number(0,9)? as u8,
+                ("map_center","end_spawn")=>v.map_spawn[2]=boolean()?,
                 ("http","max_clients")=>v.max_clients=number(1,512)? as usize,
                 ("http","accept_per_cycle")=>v.accept_per_cycle=number(1,128)? as usize,
                 ("interface","parallel_loads")=>v.parallel_loads=number(1,128)? as usize,
@@ -109,15 +112,60 @@ impl Settings{
             }
         }Ok(v)
     }
-    pub fn interface_json(&self)->Value{json!({"map_centers":self.map_centers,"map_zooms":self.map_zooms,"parallel_loads":self.parallel_loads,"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"show_prediction_debug":self.show_prediction_debug,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
+    pub fn interface_json(&self)->Value{json!({"map_centers":self.map_centers,"map_zooms":self.map_zooms,"map_spawn":self.map_spawn,"parallel_loads":self.parallel_loads,"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"show_prediction_debug":self.show_prediction_debug,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
     pub fn load(root:&Path)->Result<Self,String>{ensure_quality_config(root)?;read_settings(&root.join("config.ini"))}
 }
 fn read_settings(path:&Path)->Result<Settings,String>{let b=read_limited(path,16384)?;Settings::parse(std::str::from_utf8(&b).map_err(err)?)}
+fn default_config(q:u8)->String{
+    format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[map_center]\n; Coordinates in blocks; zoom Z0..Z9 (Z0 is closest).\noverworld_x = 0\noverworld_z = 0\noverworld_zoom = 4\noverworld_spawn = 0\nnether_x = 0\nnether_z = 0\nnether_zoom = 4\nnether_spawn = 0\nend_x = 0\nend_z = 0\nend_zoom = 4\nend_spawn = 0\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\nshow_prediction_debug = false\nparallel_loads = 32\npanel_opacity = 75\n\n[http]\nmax_clients = 128\naccept_per_cycle = 32\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q))
+}
+// Preserve every existing byte; insert only missing keys at the end of their section.
+fn complete_config(input:&str,defaults:&str)->Result<String,String>{
+    Settings::parse(input)?;
+    let mut groups:Vec<(&str,Vec<(&str,&str)>)>=Vec::new();
+    for line in defaults.lines(){let t=line.trim();
+        if let Some(s)=t.strip_prefix('[').and_then(|s|s.strip_suffix(']')){groups.push((s,Vec::new()));}
+        else if !t.starts_with(';')&&!t.starts_with('#'){if let Some((k,_))=t.split_once('='){if let Some(g)=groups.last_mut(){g.1.push((k.trim(),line));}}}
+    }
+    let mut section="";let mut seen=BTreeSet::new();let mut sections=BTreeSet::new();
+    for line in input.lines(){let t=line.trim();if let Some(s)=t.strip_prefix('[').and_then(|s|s.strip_suffix(']')){section=s.trim();sections.insert(section);}
+        else if !t.starts_with(';')&&!t.starts_with('#'){if let Some((k,_))=t.split_once('='){seen.insert((section,k.trim()));}}}
+    let mut output=String::new();let mut done=BTreeSet::new();section="";
+    let flush=|out:&mut String,s:&str,done:&mut BTreeSet<String>|{
+        if !done.insert(s.to_owned()){return;}
+        if let Some((_,keys))=groups.iter().find(|(name,_)|*name==s){for (key,line) in keys{if !seen.contains(&(s,*key)){if !out.is_empty()&&!out.ends_with('\n'){out.push('\n');}out.push_str(line);out.push('\n');}}}
+    };
+    for line in input.split_inclusive('\n'){
+        let t=line.trim();if let Some(s)=t.strip_prefix('[').and_then(|s|s.strip_suffix(']')){flush(&mut output,section,&mut done);section=s.trim();}
+        output.push_str(line);
+    }
+    flush(&mut output,section,&mut done);
+    for (name,_) in &groups{if !sections.contains(name){if !output.is_empty()&&!output.ends_with('\n'){output.push('\n');}if !output.is_empty(){output.push('\n');}output.push_str(&format!("[{name}]\n"));flush(&mut output,name,&mut done);}}
+    Settings::parse(&output)?;Ok(output)
+}
 pub fn ensure_quality_config(root:&Path)->Result<(),String>{
-    let path=root.join("config.ini");if !path.exists(){
+    let path=root.join("config.ini");
+    if !path.exists(){
         let old=root.join("config.json");let q=if old.exists(){let v:Value=serde_json::from_slice(&read_limited(&old,16384)?).map_err(err)?;parse_quality(&v)?}else{0};
-        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[map_center]\n; Coordinates in blocks; zoom Z0..Z9 (Z0 is closest).\noverworld_x = 0\noverworld_z = 0\noverworld_zoom = 4\nnether_x = 0\nnether_z = 0\nnether_zoom = 4\nend_x = 0\nend_z = 0\nend_zoom = 4\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\nshow_prediction_debug = false\nparallel_loads = 32\npanel_opacity = 75\n\n[http]\nmax_clients = 128\naccept_per_cycle = 32\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
+        atomic(&path,default_config(q).as_bytes())?;
+    }else{
+        let bytes=read_limited(&path,16384)?;let input=std::str::from_utf8(&bytes).map_err(err)?;
+        let completed=complete_config(input,&default_config(0))?;
+        if completed!=input{if completed.len()>16384{return Err("Completed config.ini exceeds size limit".into());}atomic(&path,completed.as_bytes())?;}
     }Ok(())
+}
+#[cfg(test)]
+#[test]
+fn complete_config_and_spawn_0067(){
+    let old="; keep me\n[render]\nwebp_quality = q99\nnether_height = 63\n[map_center]\noverworld_x = -42\noverworld_spawn = 1\n[http]\nmax_clients = 17";
+    let full=complete_config(old,&default_config(0)).unwrap();
+    let s=Settings::parse(&full).unwrap();
+    assert_eq!(s.quality,99);assert_eq!(s.nether_height,63);assert_eq!(s.map_centers[0][0],-42);assert_eq!(s.map_spawn,[true,false,false]);assert_eq!(s.max_clients,17);
+    assert!(full.contains("; keep me"));assert!(full.contains("end_spawn = 0"));assert!(full.contains("[overlay]"));
+    assert_eq!(complete_config(&full,&default_config(0)).unwrap(),full);
+    assert_eq!(complete_config(&default_config(99),&default_config(0)).unwrap(),default_config(99));
+    assert_eq!(Settings::parse("[map_center]\nnether_spawn=true\nend_spawn=1\n").unwrap().map_spawn,[false,true,true]);
+    assert!(complete_config("[map_center]\nend_spawn=2\n",&default_config(0)).is_err());
 }
 fn read_quality(path:&Path)->Result<u8,String>{Ok(read_settings(path)?.quality)}
 fn encode_map(img:&RgbaImage,q:u8)->Result<Vec<u8>,String>{
