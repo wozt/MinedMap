@@ -1,0 +1,3 @@
+# 0063 — Independent zoom transition
+
+A single temporary canvas holds completed, non-provisional pixels from the previous physical zoom, reprojected in world coordinates. It lives below the ring and native tiles, never participates in recursive composition or coverage. Confirmed native coverage (including empty tiles) erases the matching geographic rectangle. A new physical zoom replaces the prior snapshot; expiry is 1500 ms, with a 4096-side / 4 Mi-pixel allocation cap. Dimension, lighting and debug changes discard the snapshot. No HTTP scheduler, persistent map, INI or retention changes. Browser integration must be tested on real Leaflet.

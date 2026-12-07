@@ -36,7 +36,7 @@ function setRingDebug(value){
  debugOn=value;debugPress=false;const center=map.getCenter(),zoom=map.getZoom();
  document.querySelector('main').classList.toggle('prediction-debug',value);debugFrame.hidden=!value;debugHUD.hidden=!value;document.getElementById('prediction-overview').hidden=!value;
  map.invalidateSize({pan:false,animate:false});map.setView(center,zoom,{animate:false});
- terrain.syncRing();update();
+ terrain.dropZoomSnapshot();terrain.syncRing();update();
 }
 debugCheck.onchange=()=>setRingDebug(debugCheck.checked);
 function debugStart(e){if(!debugOn)return;const p=debugPointer(e);if(!p)return;if(e.type==='mousedown'&&e.button!==0)return;
@@ -87,7 +87,7 @@ function applyInterface(v){if(!v)return;
  for(const b of document.querySelectorAll('[data-dim]'))b.hidden=!enabledDimensions[dimensionIds.indexOf(b.dataset.dim)];
  document.getElementById('no-dimensions').hidden=any;
  if(any&&!enabledDimensions[dimensionIds.indexOf(dim)])select(dimensionIds[enabledDimensions.indexOf(true)]);
- if(!any){for(const item of terrain.cells.values())cancel(item);}
+ if(!any){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())cancel(item);}
  if(statsDefault!==v.show_stats){statsDefault=v.show_stats;statsOverride=null;}showStats(statsOverride??statsDefault);
  document.getElementById('coords').hidden=!v.show_coordinates;document.getElementById('biome').hidden=!v.show_biome;
  drawer.style.setProperty('--panel-opacity',String(v.panel_opacity/100));
@@ -217,7 +217,7 @@ function requestCell(layer,item,d,lit,revision,subtree){
     }finally{a?.close();b?.close();}
    }
   });
-  if(valid()&&result.complete){commitPixels(item,scratch,!deferredChildren,layer.isVisible(c));item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;item.provisional=false;item.nativeOnly=deferredChildren;item.lit=lit;item.paintId++;item.retryAt=0;}else if(valid()){item.retryAt=performance.now()+2000;}
+  if(valid()&&result.complete){commitPixels(item,scratch,!deferredChildren,layer.isVisible(c));if(!deferredChildren)layer.resolveZoomSnapshot(item);item.version=version;item.nativeVersion=nativeVersion;item.rootOpaque=result.rootOpaque;item.fallback=!result.rootOpaque;item.provisional=false;item.nativeOnly=deferredChildren;item.lit=lit;item.paintId++;item.retryAt=0;}else if(valid()){item.retryAt=performance.now()+2000;}
  }catch(e){if(valid()){item.retryAt=performance.now()+2000;reportError(`tile Z${level} ${c.x}/${c.y}`,e);}}finally{if(scratch){scratch.width=0;scratch.height=0;}if(source){source.width=0;source.height=0;}if(item.controller===controller){item.pending=null;item.controller=null;markDebugCell(layer,item);}}})();
 }
 // 0062: retention is a short, hidden cache of formerly visible native pixels.
@@ -255,6 +255,29 @@ function confirmEmpty(item,visible){
 }
 
 const dimensionCounts=new Map();
+// 0063: one display-only snapshot, in world pixel coordinates at the old Z.
+// Never seed a native canvas with these pixels or consult it for coverage.
+const ZOOM_TRANSITION_MS=1500,ZOOM_TRANSITION_MAX_SIDE=4096,ZOOM_TRANSITION_MAX_PIXELS=4194304;
+function zoomSnapshotGeometry(center,size,scale){
+ const x=Math.floor(center.x-size.x/(2*scale)),y=Math.floor(center.y-size.y/(2*scale));
+ const w=Math.ceil(center.x+size.x/(2*scale))-x,h=Math.ceil(center.y+size.y/(2*scale))-y;
+ if(!(w>0&&h>0&&Number.isFinite(w)&&Number.isFinite(h)))return null;
+ const density=Math.min(1,ZOOM_TRANSITION_MAX_SIDE/w,ZOOM_TRANSITION_MAX_SIDE/h,Math.sqrt(ZOOM_TRANSITION_MAX_PIXELS/(w*h)));
+ const width=Math.max(1,Math.floor(w*density)),height=Math.max(1,Math.floor(h*density));
+ return {x,y,w,h,width,height,sx:width/w,sy:height/h};
+}
+function snapshotTileRect(snapshot,c){
+ const scale=2**(snapshot.z-c.z);
+ return [(c.x*TILE*scale-snapshot.x)*snapshot.sx,(c.y*TILE*scale-snapshot.y)*snapshot.sy,TILE*scale*snapshot.sx,TILE*scale*snapshot.sy];
+}
+function eraseSnapshotTile(snapshot,c){
+ const [x,y,w,h]=snapshotTileRect(snapshot,c),l=Math.max(0,Math.floor(x)),t=Math.max(0,Math.floor(y)),r=Math.min(snapshot.canvas.width,Math.ceil(x+w)),b=Math.min(snapshot.canvas.height,Math.ceil(y+h));
+ if(r>l&&b>t)snapshot.ctx.clearRect(l,t,r-l,b-t);
+}
+function snapshotSource(item,previous,wanted,lit){
+ return item.canvas.width>0&&item.canvas.style.visibility!=='hidden'&&item.lit===lit&&item.version!==null&&!item.provisional&&((item.c.z===previous&&item.wasVisible===true)||wanted.has(lodKey(item.c)));
+}
+
 const Terrain=L.GridLayer.extend({
  initialize(options){
   L.GridLayer.prototype.initialize.call(this,options);this.cells=new Map();this.lodWanted=new Map();this.indexJobs=new Map();this.disposing=false;this.retentionTimer=null;this.retentionDeadline=Infinity;this.zoomSwitching=false;
@@ -265,13 +288,44 @@ const Terrain=L.GridLayer.extend({
    this.releaseCell(item);this.cells.delete(k);
   });
  },
+ dropZoomSnapshot(){
+  const snap=this.zoomSnapshot;if(!snap)return;this.zoomSnapshot=null;clearTimeout(snap.timer);snap.canvas.remove();snap.canvas.width=0;snap.canvas.height=0;
+ },
+ startZoomSnapshot(center,zoom,previous,target){
+  this.dropZoomSnapshot();
+  if(this.disposing||!enabledDimensions.some(Boolean))return;
+  const geometry=zoomSnapshotGeometry(map.project(center,previous),map.getSize(),map.getZoomScale(zoom,previous));if(!geometry)return;
+  const sources=[...this.cells.values()].filter(item=>snapshotSource(item,previous,this.lodWanted,light.checked)).sort((a,b)=>a.c.z-b.c.z);
+  if(!sources.length)return;
+  const canvas=document.createElement('canvas');canvas.width=geometry.width;canvas.height=geometry.height;
+  Object.assign(canvas.style,{position:'absolute',pointerEvents:'none',imageRendering:'pixelated'});
+  const ctx=canvas.getContext('2d');if(!ctx)return;ctx.imageSmoothingEnabled=false;
+  const snap={...geometry,z:previous,target,canvas,ctx,timer:null};let painted=false;
+  for(const item of sources){const [x,y,w,h]=snapshotTileRect(snap,item.c);if(x+w<=0||y+h<=0||x>=canvas.width||y>=canvas.height)continue;
+   if(item.c.z===previous&&item.wasVisible&&!item.nativeOnly)eraseSnapshotTile(snap,item.c);
+   ctx.drawImage(item.canvas,x,y,w,h);painted=true;
+  }
+  if(!painted){canvas.width=canvas.height=0;return;}
+  const pane=map.getPane('minedmap-zoom-transition')||map.createPane('minedmap-zoom-transition');pane.style.zIndex='185';pane.style.pointerEvents='none';pane.append(canvas);
+  this.zoomSnapshot=snap;this.positionZoomSnapshot();
+  snap.timer=setTimeout(()=>{if(this.zoomSnapshot===snap)this.dropZoomSnapshot();},ZOOM_TRANSITION_MS);
+ },
+ positionZoomSnapshot(){
+  const snap=this.zoomSnapshot;if(!snap)return;const scale=map.getZoomScale(map.getZoom(),snap.z),origin=map.getPixelOrigin();
+  L.DomUtil.setPosition(snap.canvas,L.point(snap.x*scale,snap.y*scale).subtract(origin));snap.canvas.style.width=snap.w*scale+'px';snap.canvas.style.height=snap.h*scale+'px';
+ },
+ resolveZoomSnapshot(item){
+  const snap=this.zoomSnapshot;if(!snap||item.c.z!==snap.target||item.c.z!==this._tileZoom||!this.isVisible(item.c))return;
+  eraseSnapshotTile(snap,item.c);
+ },
  releaseCell(item){cancel(item);item.wrapper?.remove();item.wrapper=null;item.canvas.width=0;item.canvas.height=0;},
- onRemove(m){this.disposing=true;clearTimeout(this.retentionTimer);this.retentionTimer=null;this.retentionDeadline=Infinity;for(const job of this.indexJobs.values())job.controller.abort();this.indexJobs.clear();try{L.GridLayer.prototype.onRemove.call(this,m);}finally{for(const item of this.cells.values())this.releaseCell(item);this.cells.clear();this.lodWanted.clear();}},
+ onRemove(m){this.disposing=true;this.dropZoomSnapshot();clearTimeout(this.retentionTimer);this.retentionTimer=null;this.retentionDeadline=Infinity;for(const job of this.indexJobs.values())job.controller.abort();this.indexJobs.clear();try{L.GridLayer.prototype.onRemove.call(this,m);}finally{for(const item of this.cells.values())this.releaseCell(item);this.cells.clear();this.lodWanted.clear();}},
  getEvents(){const e=L.GridLayer.prototype.getEvents.call(this);delete e.viewprereset;return e;},
  // Keep virtual half-step grid and transition snapshots; physical Z stays fixed.
  _setView(center,zoom,noPrune,noUpdate){
   const previous=this._tileZoom,z=nativeZoom(zoom,previous),changed=Number.isInteger(previous)&&z!==previous;
   if(changed){
+   this.startZoomSnapshot(center,zoom,previous,z);
    this.zoomSwitching=true;this.lodWanted.clear();
    for(const job of this.indexJobs.values())job.controller.abort();this.indexJobs.clear();
    for(const item of this.cells.values()){
@@ -283,10 +337,10 @@ const Terrain=L.GridLayer.extend({
   }
   try{
    if(changed)this._removeAllTiles();
-   // No cross-level snapshot: a resampled old image can invent pixels in a
-   // transparent destination. Reuse only canvases with matching coordinates.
+   // Old pixels are isolated in the temporary display pane, never in native cells.
    L.GridLayer.prototype._setView.call(this,center,z,noPrune,noUpdate);this._setZoomTransforms(center,zoom);
   }finally{this.zoomSwitching=false;}
+  this.positionZoomSnapshot();
   if(Number.isInteger(previous)&&Number.isInteger(this._tileZoom)&&!this.disposing)this.syncRing();
  },
  key(c){return lodKey(c);},
@@ -346,7 +400,7 @@ const Terrain=L.GridLayer.extend({
   for(const [k,item] of this.cells){
    if(this.isWanted(item.c)){
     const visible=this.isVisible(item.c);showWanted(item);item.wasVisible=visible;
-    if(item.empty||item.version!==null&&!item.nativeOnly)item.canvas.style.backgroundColor=visible?'#303030':'';
+    if(item.empty||item.version!==null&&!item.nativeOnly&&!item.provisional){item.canvas.style.backgroundColor=visible?'#303030':'';if(visible)this.resolveZoomSnapshot(item);}
     if(!item.attached)this.positionCell(item);markDebugCell(this,item);continue;
    }
    if(this.retainCell(item)){hideRetained(item);retained.push([k,item]);continue;}
@@ -358,7 +412,7 @@ const Terrain=L.GridLayer.extend({
    if(i<RETAIN_MAX){this.scheduleRetention(item.retiredAt+RETAIN_MS);markDebugCell(this,item);continue;}
    if(!item.attached){this.releaseCell(item);this.cells.delete(k);}else{discardAttached(item);markDebugCell(this,item);}
   }
-  pump();scheduleDebugPaint(this);
+  this.positionZoomSnapshot();pump();scheduleDebugPaint(this);
  },
  async refresh(dimension){
   const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;this.syncRing();
@@ -379,7 +433,7 @@ const Terrain=L.GridLayer.extend({
     cells.sort((a,b)=>this.rank(a.c)-this.rank(b.c)||dist(a.c)-dist(b.c));
     for(const item of cells){const {c}=item;if(this.cells.get(this.key(c))!==item||!this.isWanted(c))continue;
      const info=coverage.get(`${c.x}/${c.y}`),visible=this.isVisible(c);
-     if(!info||!visible&&info.rev==null){confirmEmpty(item,visible);markDebugCell(this,item);continue;}
+     if(!info||!visible&&info.rev==null){confirmEmpty(item,visible);if(visible)this.resolveZoomSnapshot?.(item);markDebugCell(this,item);continue;}
      item.empty=false;
      requestCell(this,item,dimension,lit,info.rev,info.token);
     }
@@ -403,9 +457,9 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0062')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0063')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));},50);});
-map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0062=true;
+map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
+window.__minedmapReady0063=true;

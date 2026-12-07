@@ -1,0 +1,20 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const s=fs.readFileSync(path.join(__dirname,'../plugins/minedmap-pumpkin/src/preview.js'),'utf8');
+function section(a,b){const i=s.indexOf(a),j=s.indexOf(b,i);assert.ok(i>=0&&j>i,a);return s.slice(i,j);}
+const {zoomSnapshotGeometry,snapshotTileRect,eraseSnapshotTile,snapshotSource}=new Function('const TILE=512,lodKey=c=>`${c.z}/${c.x}/${c.y}`;'+section('const ZOOM_TRANSITION_MS=','const Terrain=')+';return {zoomSnapshotGeometry,snapshotTileRect,eraseSnapshotTile,snapshotSource}')();
+const g=zoomSnapshotGeometry({x:0,y:0},{x:1024,y:1024},1);assert.deepEqual(g,{x:-512,y:-512,w:1024,h:1024,width:1024,height:1024,sx:1,sy:1});
+const big=zoomSnapshotGeometry({x:0,y:0},{x:10000,y:8000},.5);assert.ok(big.width*big.height<=4194304&&big.width<=4096&&big.height<=4096);
+const clears=[],snap={...g,z:0,canvas:{width:g.width,height:g.height},ctx:{clearRect:(...a)=>clears.push(a)}};
+assert.deepEqual(snapshotTileRect(snap,{x:-1,y:-1,z:1}),[256,256,256,256]);
+eraseSnapshotTile(snap,{x:-1,y:-1,z:1});assert.deepEqual(clears.pop(),[256,256,256,256]);
+eraseSnapshotTile(snap,{x:-1,y:-1,z:-1});assert.deepEqual(clears.pop(),[0,0,512,512]);
+eraseSnapshotTile(snap,{x:10,y:10,z:1});assert.equal(clears.length,0);
+const item={c:{x:0,y:0,z:0},canvas:{width:512,style:{}},version:'ok',lit:false,wasVisible:true,provisional:false};
+assert.ok(snapshotSource(item,0,new Map(),false));item.provisional=true;assert.ok(!snapshotSource(item,0,new Map(),false));item.provisional=false;item.canvas.style.visibility='hidden';assert.ok(!snapshotSource(item,0,new Map(),false));
+const methods=new Function('eraseSnapshotTile',`return ({${section(' dropZoomSnapshot(){',' releaseCell(item){')}})`)((snap,c)=>clears.push(c));
+let removed=0;const layer={zoomSnapshot:{target:1,canvas:{width:512,height:512,remove(){removed++;}},timer:null},_tileZoom:1,isVisible:()=>true};
+methods.resolveZoomSnapshot.call(layer,{c:{z:0}});assert.equal(clears.length,0);
+methods.resolveZoomSnapshot.call(layer,{c:{z:1}});assert.deepEqual(clears.pop(),{z:1});
+const old=layer.zoomSnapshot;methods.dropZoomSnapshot.call(layer);assert.equal(layer.zoomSnapshot,null);assert.equal(old.canvas.width,0);assert.equal(removed,1);methods.dropZoomSnapshot.call(layer);assert.equal(removed,1);
+assert.ok(s.includes('if(!deferredChildren)layer.resolveZoomSnapshot(item)'));assert.ok(s.includes('if(visible)this.resolveZoomSnapshot?.(item)'));assert.ok(s.includes('this.startZoomSnapshot(center,zoom,previous,z)'));assert.ok(s.includes('if(this.zoomSnapshot===snap)this.dropZoomSnapshot()'));
+console.log('0063: zoom reprojection, bounded snapshot, authoritative erasure and disposal passed');
