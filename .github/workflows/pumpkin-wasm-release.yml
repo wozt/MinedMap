@@ -47,6 +47,8 @@ jobs:
         run: node tools/test_minedmap_navigation_0055.js
       - name: Warm ring and prediction debug regression
         run: node tools/test_minedmap_prediction_0056.js
+      - name: Multi-resolution predictive navigation regression
+        run: node tools/test_minedmap_lod_0057.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

@@ -13,8 +13,8 @@ for(const [vx,vy] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]){
 }
 const inside=new Function(section('function insideFrame(','function debugPointer(')+';return insideFrame')();
 const frame={left:10,top:20,right:110,bottom:120};assert.ok(inside(10,20,frame));assert.ok(!inside(110,50,frame));assert.ok(!inside(50,120,frame));
-assert.ok(s.includes('predictedCells(expandRange(range,1)'));assert.ok(s.includes('if(motion.active&&motion.z===z)'));
-assert.ok(s.includes('for(const p of warmCells(range))'));assert.ok(s.includes('d.finishDrag(true)'));
+assert.ok(s.includes('lodPlan(view,z,dx,dy)'));assert.ok(s.includes('motion.active&&motion.z===z'));
+assert.ok(s.includes('ring(r1,z1,range,z,1);ring(r2,z2,r1,z1,2);'));assert.ok(s.includes('d.finishDrag(true)'));
 assert.ok(s.includes("map.on('dragstart',beginPrediction)"));assert.ok(!s.includes("map.on('mousemove',samplePrediction)"));
 assert.ok(s.includes('activePredicted>=PREFETCH_CONCURRENCY'));assert.ok(s.includes('active<8'));
 assert.ok(s.includes('j.priority()===0')&&s.includes('j.priority()===1')&&s.includes('j.priority()===2'));
