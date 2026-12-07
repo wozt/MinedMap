@@ -1,9 +1,9 @@
 //! Offline fullrender through the read-only Pumpkin saved-world extension.
 //! No chunk tickets, world writes, generation, or sandbox escapes.
-use std::{collections::VecDeque, io::Cursor, num::NonZeroU16};
+use std::{collections::VecDeque, num::NonZeroU16};
 use minedmap::{render::{ProcessedChunk,ProcessedRegion,render_map_chunk,render_chunk_lightmap},resource::{BlockTypes,BiomeTypes,BlockFlag,Biome},types::*,world::{self,de,layer::{LayerData,BlockHeight}}};
 use pumpkin_plugin_api::saved_world;
-use image::{DynamicImage,ImageFormat};
+use image::{DynamicImage,RgbaImage};
 use crate::cache::{Cache,Key,DIMENSIONS};
 use crate::texture::Atlas;
 const MAX_INPUTS:usize=65536;
@@ -28,7 +28,7 @@ struct Current{input:Input,indices:VecDeque<usize>,chunk_attempt:u8}
 struct RenderScratch{names:Vec<String>,surface_names:Vec<String>}
 impl Default for RenderScratch{fn default()->Self{Self{names:vec![String::new();256],surface_names:vec![String::new();256]}}}
 impl RenderScratch{fn reset(&mut self){for s in self.names.iter_mut().chain(self.surface_names.iter_mut()){s.clear();}}}
-pub struct Job{files:VecDeque<Input>,current:Option<Current>,world:String,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64,skip_cached:bool, skipped:u64, selected_dim:Option<usize>,failed:Vec<String>,scratch:RenderScratch}
+pub struct Job{files:VecDeque<Input>,current:Option<Current>,world:String,radius:Option<Radius>,pub scanned:u64,pub rendered:u64,pub errors:u64,pub regions_done:u64,pub regions_total:usize,pub last_error:Option<String>,pub retries:u64,skip_cached:bool, skipped:u64, selected_dim:Option<usize>,centers:[Option<(i32,i32)>;3],source_chunks:u64,failed:Vec<String>,scratch:RenderScratch}
 fn fail(e:impl std::fmt::Display)->String{e.to_string()}
 impl Job{
     pub fn new(world:&str,dim:Option<usize>,radius:Option<Radius>)->Result<Self,String>{
@@ -48,18 +48,19 @@ impl Job{
         }
         if files.is_empty(){return Err("No saved terrain regions match this render".into());}
         files.sort_by_key(|v|(v.dim,v.x,v.z));files.dedup_by_key(|v|(v.dim,v.x,v.z));let total=files.len();
-        Ok(Self{files:files.into(),current:None,world:world.to_owned(),radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0,skip_cached:false,skipped:0,selected_dim:dim,failed:Vec::new(),scratch:RenderScratch::default()})
+        Ok(Self{files:files.into(),current:None,world:world.to_owned(),radius,scanned:0,rendered:0,errors:0,regions_done:0,regions_total:total,last_error:None,retries:0,skip_cached:false,skipped:0,selected_dim:dim,centers:[None;3],source_chunks:0,failed:Vec::new(),scratch:RenderScratch::default()})
     }
     pub fn skip_existing(&mut self){self.skip_cached=true;}
     pub fn prioritize(&mut self,centers:[Option<(i32,i32)>;3]){
+        self.centers=centers;
         self.files.make_contiguous().sort_by_key(|v|{let (x,z)=centers[v.dim].unwrap_or((0,0));let dx=i64::from(v.x)-i64::from(x.div_euclid(32));let dz=i64::from(v.z)-i64::from(z.div_euclid(32));(v.dim,dx*dx+dz*dz,v.x,v.z)});
     }
     pub fn checkpoint(&self,world:&str,paused:bool)->serde_json::Value{
         let pending:Vec<_>=self.current.iter().map(|c|&c.input).chain(self.files.iter()).map(|i|[i.dim as i64,i.x as i64,i.z as i64]).collect();
-        serde_json::json!({"version":1,"world":world,"dimension":self.selected_dim,"radius":self.radius.map(|r|[r.dim as i64,r.x as i64,r.z as i64,r.blocks as i64]),"pending":pending,"regions_total":self.regions_total,"regions_done":self.regions_done,"rendered":self.rendered,"scanned":self.scanned,"skipped":self.skipped,"errors":self.errors,"retries":self.retries,"last_error":self.last_error,"failed":self.failed,"skip_cached":self.skip_cached,"paused":paused})
+        serde_json::json!({"version":2,"world":world,"centers":self.centers,"source_chunks":self.source_chunks,"current_slots":self.current.as_ref().map(|c|&c.indices),"current_attempt":self.current.as_ref().map(|c|c.chunk_attempt),"dimension":self.selected_dim,"radius":self.radius.map(|r|[r.dim as i64,r.x as i64,r.z as i64,r.blocks as i64]),"pending":pending,"regions_total":self.regions_total,"regions_done":self.regions_done,"rendered":self.rendered,"scanned":self.scanned,"skipped":self.skipped,"errors":self.errors,"retries":self.retries,"last_error":self.last_error,"failed":self.failed,"skip_cached":self.skip_cached,"paused":paused})
     }
     pub fn restore(world:&str,v:&serde_json::Value)->Result<Self,String>{
-        if v["version"].as_u64()!=Some(1)||v["world"].as_str()!=Some(world){return Err("Checkpoint version/world mismatch".into());}
+        if v["version"].as_u64()!=Some(2)||v["world"].as_str()!=Some(world){return Err("Checkpoint version/world mismatch".into());}
         let dim=v["dimension"].as_u64().map(|d|d as usize);if dim.is_some_and(|d|d>=3){return Err("Invalid checkpoint dimension".into());}
         let radius=if v["radius"].is_null(){None}else{let a=v["radius"].as_array().ok_or("Invalid checkpoint radius")?;if a.len()!=4{return Err("Invalid checkpoint radius".into());}let get=|i:usize|a[i].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Invalid checkpoint radius");let d=get(0)?;let blocks=get(3)?;if !(0..3).contains(&d)||!(1..=10000).contains(&blocks){return Err("Invalid checkpoint radius".into());}Some(Radius{dim:d as usize,x:get(1)?,z:get(2)?,blocks})};
         let mut job=Self::new(world,dim,radius)?;
@@ -68,12 +69,16 @@ impl Job{
         for row in pending{let a=row.as_array().ok_or("Invalid checkpoint region")?;if a.len()!=3{return Err("Invalid checkpoint region".into());}let k=(a[0].as_i64().ok_or("Invalid region")?,a[1].as_i64().ok_or("Invalid region")?,a[2].as_i64().ok_or("Invalid region")?);job.files.push_back(available.remove(&k).ok_or("Checkpoint source region missing; verify world and saved-world API")?);}
         job.regions_total=v["regions_total"].as_u64().ok_or("Missing checkpoint total")? as usize;job.regions_done=v["regions_done"].as_u64().unwrap_or(0);
         if job.regions_total>MAX_INPUTS||job.regions_done+job.files.len() as u64!=job.regions_total as u64{return Err("Inconsistent checkpoint region count".into());}
-        job.rendered=v["rendered"].as_u64().unwrap_or(0);job.scanned=v["scanned"].as_u64().unwrap_or(0);job.skipped=v["skipped"].as_u64().unwrap_or(0);job.errors=v["errors"].as_u64().unwrap_or(0);job.retries=v["retries"].as_u64().unwrap_or(0);job.last_error=v["last_error"].as_str().map(str::to_owned);job.failed=v["failed"].as_array().map(|a|a.iter().filter_map(|x|x.as_str().map(str::to_owned)).collect()).unwrap_or_default();job.skip_cached=v["skip_cached"].as_bool().unwrap_or(false);Ok(job)
+        job.rendered=v["rendered"].as_u64().unwrap_or(0);job.scanned=v["scanned"].as_u64().unwrap_or(0);job.skipped=v["skipped"].as_u64().unwrap_or(0);job.errors=v["errors"].as_u64().unwrap_or(0);job.retries=v["retries"].as_u64().unwrap_or(0);job.last_error=v["last_error"].as_str().map(str::to_owned);job.failed=v["failed"].as_array().map(|a|a.iter().filter_map(|x|x.as_str().map(str::to_owned)).collect()).unwrap_or_default();job.skip_cached=v["skip_cached"].as_bool().unwrap_or(false);
+        job.source_chunks=v["source_chunks"].as_u64().unwrap_or(0);
+        job.centers=serde_json::from_value(v["centers"].clone()).map_err(fail)?;
+        if let Some(slots)=v["current_slots"].as_array(){let input=job.files.pop_front().ok_or("Missing checkpoint current region")?;let mut indices=VecDeque::new();for slot in slots{let n=slot.as_u64().filter(|n|*n<1024).ok_or("Invalid checkpoint chunk slot")?;indices.push_back(n as usize);}let attempt=v["current_attempt"].as_u64().unwrap_or(0).min(2) as u8;job.current=Some(Current{input,indices,chunk_attempt:attempt});}
+        Ok(job)
     }
     fn error(&mut self,message:String){self.errors=self.errors.saturating_add(1);tracing::warn!("MinedMap offline: {message}");if self.failed.len()<65536{self.failed.push(message.clone());}self.last_error=Some(message);}
     fn retry(&mut self,mut input:Input,message:String){if input.attempt<2{input.attempt+=1;self.retries+=1;tracing::warn!("MinedMap source retry {}: {message}",input.label());self.files.push_back(input);}else{self.error(format!("{}: {message}",input.label()));self.regions_done+=1;}}
     pub fn failure_report(&self)->serde_json::Value{serde_json::json!({"world":self.world,"failed":self.failed,"errors":self.errors,"truncated":self.errors>self.failed.len() as u64})}
-    pub fn status(&self)->serde_json::Value{serde_json::json!({"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"skipped":self.skipped,"last_error":self.last_error,"failed_records":self.failed.len(),"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
+    pub fn status(&self)->serde_json::Value{serde_json::json!({"mode":if self.skip_cached{"missingrender"}else if self.radius.is_some(){"radiusrender"}else{"fullrender"},"source_chunks_seen":self.source_chunks,"regions_done":self.regions_done,"regions_total":self.regions_total,"scanned":self.scanned,"rendered":self.rendered,"errors":self.errors,"retries":self.retries,"skipped":self.skipped,"last_error":self.last_error,"failed_records":self.failed.len(),"current_region":self.current.as_ref().map(|c|serde_json::json!({"dimension":DIMENSIONS[c.input.dim],"x":c.input.x,"z":c.input.z,"remaining":c.indices.len()}))})}
     /// A single region open or a single verified chunk per invocation.
     /// Returns true only after all matching saved regions are exhausted.
     pub fn step(&mut self,cache:&mut Cache,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas)->bool{
@@ -82,6 +87,10 @@ impl Job{
             match saved_world::list_chunk_slots(&self.world,&dimension(input.dim),input.x,input.z){
                 Ok(slots) if slots.iter().all(|&s|s<1024)=>{
                     let mut slots=slots;slots.sort_unstable();slots.dedup();
+                    self.source_chunks+=slots.len() as u64;
+                    // Each region is processed in contiguous 4x4 chunk tiles, starting nearest the spawn.
+                    let (sx,sz)=self.centers[input.dim].unwrap_or((0,0));
+                    slots.sort_by_key(|s|{let x=i32::from(*s%32);let z=i32::from(*s/32);let tx=input.x*8+x.div_euclid(4);let tz=input.z*8+z.div_euclid(4);let dx=i64::from(tx-sx.div_euclid(4));let dz=i64::from(tz-sz.div_euclid(4));(dx*dx+dz*dz,tx,tz,z.rem_euclid(4),x.rem_euclid(4))});
                     self.current=Some(Current{input,indices:slots.into_iter().map(usize::from).collect(),chunk_attempt:0});
                 },Ok(_)=>self.retry(input,"Invalid saved chunk slot".into()),Err(e)=>self.retry(input,api_error(e)),
             }return false;
@@ -105,7 +114,6 @@ impl Job{
         self.current=Some(current);false
     }
 }
-fn png(image:DynamicImage)->Result<Vec<u8>,String>{let mut out=Cursor::new(Vec::new());image.write_to(&mut out,ImageFormat::Png).map_err(fail)?;Ok(out.into_inner())}
 // Names for the cursor footer come from the original modern biome palette,
 // never by guessing a biome from its colour. Legacy chunks keep an empty name.
 fn biome_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)->Option<&str>{
@@ -121,7 +129,7 @@ fn block_name(data:&de::Chunk,section_index:Option<usize>,y:i32,x:usize,z:usize)
     let idx=if n==1{0}else{let bits=((usize::BITS-(n-1).leading_zeros()) as usize).max(4);let per=64/bits;let i=y.rem_euclid(16) as usize*256+z*16+x;let word=*block_states.data.as_ref()?.get(i/per)? as u64;((word>>((i%per)*bits))&((1u64<<bits)-1)) as usize};
     Some(block_states.palette.get(idx)?.as_ref())
 }
-fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(Vec<u8>,Vec<u8>),String>{
+fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y:i32,atlas:&Atlas,scratch:&mut RenderScratch)->Result<(RgbaImage,RgbaImage),String>{
     scratch.reset();
     let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
     let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
@@ -142,6 +150,6 @@ fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y
         if pending.is_empty(){break;}
     }
     let coords=ChunkCoords{x:ChunkX::new(key.x.rem_euclid(32)),z:ChunkZ::new(key.z.rem_euclid(32))};let mut region=ProcessedRegion::default();region.biome_list=list;region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:layer.blocks,biomes:layer.biomes,depths:layer.depths}));
-    let map=render_map_chunk(&region,coords);let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((png(DynamicImage::ImageRgba8(map))?,png(DynamicImage::ImageLumaA8(light))?))
+    let map=render_map_chunk(&region,coords);let map=atlas.apply(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((map,DynamicImage::ImageLumaA8(light).to_rgba8()))
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn radius_boundaries(){let r=Radius{dim:0,x:0,z:0,blocks:16};assert!(r.contains(Key{dim:0,x:-1,z:0}));assert!(r.contains(Key{dim:0,x:1,z:0}));assert!(!r.contains(Key{dim:0,x:1,z:1}));assert!(!r.contains(Key{dim:1,x:0,z:0}));assert!(r.intersects_region(-1,0));assert!(!r.intersects_region(1,0));}}

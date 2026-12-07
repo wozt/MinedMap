@@ -14,46 +14,31 @@ use pumpkin_plugin_api::{Context, Plugin, PluginMetadata, register_plugin, sched
 use std::{path::PathBuf,sync::{Arc,Mutex}};
 struct State { http:HttpServer,capture:Capture }
 fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/json",value.to_string().into_bytes())}
-fn route(capture:&mut Capture,path:&str)->Response{
+fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview-0034.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0035.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),
         "/leaflet.css"=>Response::new("200 OK","text/css; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.css").as_slice()),
         "/status.json"=>json(capture.status_json()),
         _=>{
             let parts:Vec<_>=path.split('/').collect();
             if let ["","zoom-index",dim,level,x0,z0,x1,z1]=parts.as_slice(){
-                if let (Ok(level),Some(z1))=(level.parse::<u8>(),z1.strip_suffix(".json")){if let (Some(lo),Some(hi))=(Key::new(dim,x0,z0),Key::new(dim,x1,z1)){return json(capture.cache.as_mut().map_or_else(||serde_json::json!({"tiles":[],"pending":0}),|c|c.zoom_index(lo.dim,level,lo.x,lo.z,hi.x,hi.z)));}}
+                if let (Ok(level),Some(z1))=(level.parse::<u8>(),z1.strip_suffix(".json")){if let (Some(lo),Some(hi))=(Key::new(dim,x0,z0),Key::new(dim,x1,z1)){return json(capture.cache.as_ref().map_or_else(||serde_json::json!({"tiles":[],"pending":0}),|c|c.published().index(lo.dim,level,lo.x,lo.z,hi.x,hi.z)));}}
                 return Response::text("400 Bad Request","Invalid zoom viewport");
             }
             if let ["","zoom-tile",dim,level,x,z,kind]=parts.as_slice(){
-                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if matches!(*kind,"map.png"|"light.png"){if let Some(png)=capture.cache.as_mut().and_then(|c|c.zoom_image(k.dim,level,k.x,k.z,*kind=="light.png")){let mime=if png.starts_with(b"RIFF")&&png.get(8..12)==Some(b"WEBP".as_slice()){ "image/webp" }else{ "image/png" };return Response::new("200 OK",mime,png);}}}
+                if let (Ok(level),Some(k))=(level.parse::<u8>(),Key::new(dim,x,z)){if matches!(*kind,"map.webp"|"light.webp"){if let Some(webp)=capture.cache.as_ref().and_then(|c|c.published().image(k.dim,level,k.x,k.z,*kind=="light.webp")){return Response::new("200 OK","image/webp",webp);}}}
                 return Response::text("404 Not Found","Zoom tile not ready");
             }
             if let ["","biome",dim,x,z]=parts.as_slice(){
                 if let (Ok(x),Some(z))=(x.parse::<i32>(),z.strip_suffix(".json").and_then(|v|v.parse::<i32>().ok())){
                     if let Some(k)=Key::new(dim,&x.div_euclid(16).to_string(),&z.div_euclid(16).to_string()){
-                        let biome=capture.cache.as_ref().and_then(|c|c.biome(k,x.rem_euclid(16) as usize,z.rem_euclid(16) as usize));
+                        let biome=capture.cache.as_ref().and_then(|c|c.published().biome(k,x.rem_euclid(16) as usize,z.rem_euclid(16) as usize));
                         return json(serde_json::json!({"biome":biome,"x":x,"z":z}));
                     }
                 }
                 return Response::text("400 Bad Request","Invalid biome coordinates");
-            }
-            if let ["","index",dim,x0,z0,x1,z1]=parts.as_slice(){
-                if let Some(z1)=z1.strip_suffix(".json"){
-                    if let (Some(lo),Some(hi))=(Key::new(dim,x0,z0),Key::new(dim,x1,z1)){
-                        return json(capture.cache.as_ref().map_or_else(||serde_json::json!({"tiles":[],"limited":false}),|c|c.viewport(lo,hi)));
-                    }
-                }
-                return Response::text("400 Bad Request","Invalid viewport");
-            }
-            if let ["","tile",dim,x,z,kind]=parts.as_slice(){
-                if let Some(k)=Key::new(dim,x,z){
-                    if matches!(*kind,"map.png"|"light.png"){
-                        if let Some(png)=capture.cache.as_ref().and_then(|c|c.image(k,*kind=="light.png")){return Response::new("200 OK","image/png",png);}
-                    }
-                }
             }
             Response::text("404 Not Found","Not found")
         }
@@ -73,6 +58,6 @@ impl Plugin for MinedMapPlugin{
         let shared=Arc::clone(&self.state);let id=context.schedule_repeating_task(20,1,move|server|{if let Ok(mut guard)=shared.try_lock(){if let Some(State{http,capture})=guard.as_mut(){http.poll(|path|route(capture,path));capture.step(server);}}});
         *self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?=Some(id);Ok(())
     }
-    fn on_unload(&self,_context:Context)->pumpkin_plugin_api::Result<()>{if let Some(id)=self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?.take(){cancel_task(id);}self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?.take();Ok(())}
+    fn on_unload(&self,_context:Context)->pumpkin_plugin_api::Result<()>{if let Some(id)=self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?.take(){cancel_task(id);}if let Some(mut state)=self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?.take(){state.capture.shutdown();}Ok(())}
 }
 register_plugin!(MinedMapPlugin);

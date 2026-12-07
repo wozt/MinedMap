@@ -1,38 +1,29 @@
 #!/usr/bin/env python3
-"""Read-only MMZ1 tile gateway. Bind to loopback or a private Docker bridge."""
+"""Read-only WebP tile gateway (0035). Bind to loopback or a private Docker bridge."""
 import argparse
-import http.client
 import re
-import struct
 import urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore
 
-ROUTE = re.compile(r'/zoom-tile/(overworld|the_nether|the_end)/([0-8])/(-?\d{1,7})/(-?\d{1,7})/(map|light)\.png\Z')
+ROUTE = re.compile(r'/zoom-tile/(overworld|the_nether|the_end)/([1-9])/(-?\d{1,7})/(-?\d{1,7})/(map|light)\.webp\Z')
 MAX_BYTES = 2*1024*1024
-PNG = b'\x89PNG\r\n\x1a\n'
 
 def read_tile(root, path):
     m = ROUTE.fullmatch(path)
     if not m: return None
     dim, level, x, z, kind = m.groups()
     level, x, z = int(level), int(x), int(z)
-    if max(abs(x),abs(z)) > 468751//(2**level)+1: return None
-    p = root / dim / str(level) / f'{x}_{z}.bin'
+    if max(abs(x),abs(z)) > 468751//(2**(level-1))+1: return None
+    p = root / dim / f'z{level}' / f'{x}_{z}{".light" if kind=="light" else ""}.webp'
     try:
         if not p.resolve().is_relative_to(root): return None
-        with p.open('rb') as f: data=f.read(MAX_BYTES+1)
+        with p.open('rb') as f: body=f.read(MAX_BYTES+1)
     except OSError: return None
-    if len(data)<24 or len(data)>MAX_BYTES or data[:4]!=b'MMZ1': return None
-    n=struct.unpack('>I',data[4:8])[0]
-    if not 0<n<len(data)-16: return None
-    body=data[16:16+n] if kind=='map' else data[16+n:]
-    if body.startswith(PNG): mime='image/png'
-    elif body[:4]==b'RIFF' and body[8:12]==b'WEBP': mime='image/webp'
-    else: return None
+    if not 12<=len(body)<=MAX_BYTES or body[:4]!=b'RIFF' or body[8:12]!=b'WEBP': return None
     import hashlib
-    return body,mime,'"'+hashlib.blake2s(body,digest_size=16).hexdigest()+'"'
+    return body,'image/webp','"'+hashlib.blake2s(body,digest_size=16).hexdigest()+'"'
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
