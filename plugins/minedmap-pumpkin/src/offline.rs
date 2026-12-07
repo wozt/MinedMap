@@ -90,7 +90,7 @@ impl Job{
                     self.source_chunks+=slots.len() as u64;
                     // Each region is processed in contiguous 4x4 chunk tiles, starting nearest the spawn.
                     let (sx,sz)=self.centers[input.dim].unwrap_or((0,0));
-                    slots.sort_by_key(|s|{let x=i32::from(*s%32);let z=i32::from(*s/32);let tx=input.x*8+x.div_euclid(4);let tz=input.z*8+z.div_euclid(4);let dx=i64::from(tx-sx.div_euclid(4));let dz=i64::from(tz-sz.div_euclid(4));(dx*dx+dz*dz,tx,tz,z.rem_euclid(4),x.rem_euclid(4))});
+                    slots.sort_by_key(|s|{let x=i32::from(*s%32);let z=i32::from(*s/32);let tx=input.x*8+x.div_euclid(4);let tz=input.z*8+z.div_euclid(4);let dx=i64::from(tx-sx.div_euclid(4));let dz=i64::from(tz-sz.div_euclid(4));{let gx=tx.div_euclid(2);let gz=tz.div_euclid(2);let px=gx-sx.div_euclid(8);let pz=gz-sz.div_euclid(8);(i64::from(px)*i64::from(px)+i64::from(pz)*i64::from(pz),gx,gz,dx*dx+dz*dz,tx,tz,z.rem_euclid(4),x.rem_euclid(4))}});
                     self.current=Some(Current{input,indices:slots.into_iter().map(usize::from).collect(),chunk_attempt:0});
                 },Ok(_)=>self.retry(input,"Invalid saved chunk slot".into()),Err(e)=>self.retry(input,api_error(e)),
             }return false;
