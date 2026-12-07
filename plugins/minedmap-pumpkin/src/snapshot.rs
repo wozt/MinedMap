@@ -83,7 +83,25 @@ impl Work {
                     if !c.is(BlockFlag::Water) {self.layer.depths[coords]=Some(BlockHeight(y));self.finish_column();continue;}
                 } else if !self.surface {self.light=chunk.get_block_light(pos()).min(15);}
             }
-            if y<=self.min_y {self.finish_column();} else {self.y=Some(y-1);}
+            if y<=self.min_y {
+                // No interior air pocket: use the actual block at the scan ceiling.
+                if self.key.dim==1&&!self.gap&&!self.surface{
+                    let top_y=self.max_y;let top=||BlockPos{x,y:top_y,z};
+                    let id=chunk.get_block_state_id(top());
+                    let (name,color)=names.entry(id).or_insert_with(||{let n=chunk.get_block_state(top()).block_name;let c=blocks.get(&n).map(|b|b.block_color);(n,c)});
+                    if !is_air(name){if let Some(c)=*color{
+                        self.layer.blocks[coords]=Some(c);self.layer.depths[coords]=Some(BlockHeight(self.max_y));
+                        self.surface_names[self.column]=name.clone();
+                        let biome=biome_name(&format!("{:?}",chunk.get_biome(top())));
+                        self.biome_names[self.column]=biome.clone();
+                        let b=*biomes.get(&biome).unwrap_or_else(||{self.unknown=true;biomes.get_fallback()});
+                        let i=if let Some(i)=self.biome_list.iter().position(|v|*v==b){i}else{self.biome_list.push(b);self.biome_list.len()-1};
+                        self.layer.biomes[coords]=NonZeroU16::new((i+1) as u16);
+                        self.layer.block_light[coords]=chunk.get_block_light(top()).min(15);
+                    }}
+                }
+                self.finish_column();
+            } else {self.y=Some(y-1);}
         }
     }
 }
@@ -103,7 +121,7 @@ impl Capture {
         let offline_budget=env_int("MINEDMAP_OFFLINE_CHUNKS_PER_TICK",8usize)?;let offline_ms=env_int("MINEDMAP_OFFLINE_MS_PER_TICK",8u64)?;let zoom_interval=env_int("MINEDMAP_ZOOM_INTERVAL",1u64)?;if !(1..=20).contains(&zoom_interval){return Err("MINEDMAP_ZOOM_INTERVAL must be 1..20".into());}
         if !(1..=64).contains(&offline_budget)||!(1..=30).contains(&offline_ms){return Err("Invalid offline render budget".into());}
         let refresh=env_int("MINEDMAP_REFRESH_TICKS",1200u64)?;
-        let nether_y=env_int("MINEDMAP_NETHER_CEILING",127i32)?;
+        let nether_y=env_int("MINEDMAP_NETHER_CEILING",75i32)?;
         let fallback=(env_int("MINEDMAP_CHUNK_X",0i32)?,env_int("MINEDMAP_CHUNK_Z",0i32)?);
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
@@ -114,7 +132,7 @@ impl Capture {
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0050","architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0053","navigation_patch":"0053","nether_ceiling":self.nether_y,"architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn atomic_json(&self,name:&str,v:&serde_json::Value)->Result<(),String>{
         use std::io::Write;

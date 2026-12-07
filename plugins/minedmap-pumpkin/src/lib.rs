@@ -19,7 +19,7 @@ fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/j
 fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview-0050.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0053.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
         "/z1-atlas.bin"=>match capture.cache.as_ref(){Some(c)=>Response::new("200 OK","application/octet-stream",c.published().atlas_bytes()),None=>Response::text("503 Service Unavailable","Cache not ready")},
         "/z1-worker.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("z1-worker.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),
@@ -27,6 +27,10 @@ fn route(capture:&Capture,path:&str)->Response{
         "/status.json"=>json(capture.status_json()),
         _=>{
             let parts:Vec<_>=path.split('/').collect();
+            if let ["","zoom-fallback",dim,level,x,z]=parts.as_slice(){
+                if let (Ok(level),Some(z))=(level.parse::<u8>(),z.strip_suffix(".json")){if let Some(k)=Key::new(dim,x,z){return json(capture.cache.as_ref().map_or_else(||serde_json::json!({"tiles":[],"limited":false}),|c|c.published().fallback(k.dim,level,k.x,k.z)));}}
+                return Response::text("400 Bad Request","Invalid fallback tile");
+            }
             if let ["","zoom-index",dim,level,x0,z0,x1,z1]=parts.as_slice(){
                 if let (Ok(level),Some(z1))=(level.parse::<u8>(),z1.strip_suffix(".json")){if let (Some(lo),Some(hi))=(Key::new(dim,x0,z0),Key::new(dim,x1,z1)){return json(capture.cache.as_ref().map_or_else(||serde_json::json!({"tiles":[],"pending":0}),|c|c.published().index(lo.dim,level,lo.x,lo.z,hi.x,hi.z)));}}
                 return Response::text("400 Bad Request","Invalid zoom viewport");

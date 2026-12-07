@@ -57,6 +57,8 @@ MINEDMAP_BIND = "127.0.0.1"
                     assert status["texture_pixels_per_block"] == 8, status
                     assert status["texture_patch"] == "0041", status
                     assert status["image_patch"] == "0051", status
+                    assert status["navigation_patch"] == "0053", status
+                    assert status["nether_ceiling"] == 75, status
                     # HTTP can become ready before the first capture callback.
                     # Keep polling within the existing 180-second deadline.
                     if not status["cache_ready"]:

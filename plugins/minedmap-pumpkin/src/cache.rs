@@ -105,6 +105,28 @@ impl Published{
     fn dirty(&self,k:TileKey)->PathBuf{self.work(k).join(format!("{}.dirty",k.stem()))}
     fn has_files(&self,k:TileKey,rev:u64)->bool{(if k.level==1{self.recipes(k,rev).is_file()}else if k.level==2{true}else{self.public_image(k,false).is_file()})&&self.published_image(k,rev,true).is_file()}
     pub fn image(&self,dim:usize,level:u8,x:i32,z:i32,light:bool)->Option<Vec<u8>>{let k=TileKey{dim,level,x,z};if !k.valid(){return None;}let rev=*self.versions.get(&k)?;if k.level<=2&&!light{return None;}let b=read_limited(&self.published_image(k,rev,light),MAX_IMAGE).ok()?;is_webp(&b).then_some(b)}
+    // 0053: a sparse, bounded cover using only already-published descendants.
+    // Never reads image files or invokes the renderer. Prefer the coarsest available
+    // tile in each quadrant; a parent in the cover masks its descendants.
+    pub fn fallback(&self,dim:usize,level:u8,x:i32,z:i32)->Value{
+        let root=TileKey{dim,level,x,z};
+        if !root.valid()||level<=1{return json!({"tiles":[],"limited":false});}
+        let mut covered=BTreeSet::new();let mut tiles=Vec::new();
+        const LIMIT:usize=128;
+        for l in (1..level).rev(){
+            let f=1i32<<(level-l);let x0=x*f;let z0=z*f;
+            for xx in x0..x0+f{
+                let lo=TileKey{dim,level:l,x:xx,z:z0};let hi=TileKey{dim,level:l,x:xx,z:z0+f-1};
+                for (k,v) in self.versions.range(lo..=hi){
+                    if (l+1..level).any(|p|{let scale=1i32<<(p-l);covered.contains(&TileKey{dim,level:p,x:k.x.div_euclid(scale),z:k.z.div_euclid(scale)})}){continue;}
+                    if tiles.len()>=LIMIT{return json!({"tiles":tiles,"limited":true});}
+                    let rev=if l>=3{format!("{}-{}",hex(*v),self.qualities.get(k).copied().unwrap_or(0))}else{hex(*v)};
+                    covered.insert(*k);tiles.push(json!([l,k.x,k.z,rev]));
+                }
+            }
+        }
+        json!({"tiles":tiles,"limited":false})
+    }
     pub fn index(&self,dim:usize,level:u8,x0:i32,z0:i32,x1:i32,z1:i32)->Value{
         let lo=TileKey{dim,level,x:x0,z:z0};let hi=TileKey{dim,level,x:x1,z:z1};if !lo.valid()||!hi.valid()||x0>x1||z0>z1||i64::from(x1-x0+1)*i64::from(z1-z0+1)>1024{return json!({"tiles":[],"pending":0,"limited":true});}
         let mut tiles=Vec::new();let mut absent=Vec::new();for z in z0..=z1{for x in x0..=x1{let k=TileKey{dim,level,x,z};if let Some(v)=self.versions.get(&k){let rev=if level>=3{format!("{}-{}",hex(*v),self.qualities.get(&k).copied().unwrap_or(0))}else{hex(*v)};tiles.push(json!([x,z,rev]));}else{absent.push([x,z]);}}}json!({"tiles":tiles,"absent":absent,"pending":0,"limited":false})
@@ -288,6 +310,14 @@ impl Cache{
         }
         atomic(&root.join("config.json"),b"{\"webp_quality\":\"q69\"}").unwrap();c.poll_quality();assert_eq!(c.quality_label(),"lossless");assert!(c.dirty.is_empty());assert!(c.config_error.is_some());
         atomic(&root.join("config.json"),b"{\"webp_quality\":\"q99\"}").unwrap();c.poll_quality();drop(c);let mut c=Cache::open(&root,"quality",127,atlas).unwrap();assert_eq!(c.dirty.len(),7);for _ in 0..100{c.zoom_step();}assert!(c.dirty.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]fn sparse_fallback_0053(){
+        let root=temp();let mut c=Cache::open(&root,"test",75,Atlas::empty_for_test()).unwrap();
+        let a=TileKey{dim:0,level:6,x:-2,z:-2};let b=TileKey{dim:0,level:5,x:-4,z:-4};let d=TileKey{dim:0,level:5,x:-1,z:-1};
+        c.published.versions.insert(a,1);c.published.versions.insert(b,2);c.published.versions.insert(d,3);
+        let v=c.published.fallback(0,7,-1,-1);let tiles=v["tiles"].as_array().unwrap();assert_eq!(tiles.len(),2);assert_eq!(tiles[0][0],6);assert_eq!(tiles[1][0],5);assert_eq!(tiles[1][1],-1);assert_eq!(v["limited"],false);
+        assert_eq!(c.published.fallback(1,7,-1,-1)["tiles"].as_array().unwrap().len(),0);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]fn negative_and_levels(){let k=Key{dim:0,x:-1,z:-5};assert_eq!((k.tile().x,k.tile().z,k.slot()),(-1,-2,15));let mut t=k.tile();for level in 1..=9{assert_eq!(t.level,level);assert!(t.valid());if level<9{t=t.parent().unwrap();}}assert!(t.parent().is_none());}

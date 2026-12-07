@@ -53,7 +53,7 @@ impl Job{
     pub fn skip_existing(&mut self){self.skip_cached=true;}
     pub fn prioritize(&mut self,centers:[Option<(i32,i32)>;3]){
         self.centers=centers;
-        self.files.make_contiguous().sort_by_key(|v|{let (x,z)=centers[v.dim].unwrap_or((0,0));let dx=i64::from(v.x)-i64::from(x.div_euclid(32));let dz=i64::from(v.z)-i64::from(z.div_euclid(32));(v.dim,dx*dx+dz*dz,v.x,v.z)});
+        self.files.make_contiguous().sort_by_key(|v|{let (x,z)=centers[v.dim].unwrap_or((0,0));let dx=i64::from(v.x)-i64::from(x.div_euclid(32));let dz=i64::from(v.z)-i64::from(z.div_euclid(32));(v.dim,dx.abs().max(dz.abs()),[(v.x.div_euclid(32),v.z.div_euclid(32)),(v.x.div_euclid(16),v.z.div_euclid(16)),(v.x.div_euclid(8),v.z.div_euclid(8)),(v.x.div_euclid(4),v.z.div_euclid(4)),(v.x.div_euclid(2),v.z.div_euclid(2))],v.x,v.z)});
     }
     pub fn checkpoint(&self,world:&str,paused:bool)->serde_json::Value{
         let pending:Vec<_>=self.current.iter().map(|c|&c.input).chain(self.files.iter()).map(|i|[i.dim as i64,i.x as i64,i.z as i64]).collect();
@@ -73,6 +73,7 @@ impl Job{
         job.source_chunks=v["source_chunks"].as_u64().unwrap_or(0);
         job.centers=serde_json::from_value(v["centers"].clone()).map_err(fail)?;
         if let Some(slots)=v["current_slots"].as_array(){let input=job.files.pop_front().ok_or("Missing checkpoint current region")?;let mut indices=VecDeque::new();for slot in slots{let n=slot.as_u64().filter(|n|*n<1024).ok_or("Invalid checkpoint chunk slot")?;indices.push_back(n as usize);}let attempt=v["current_attempt"].as_u64().unwrap_or(0).min(2) as u8;job.current=Some(Current{input,indices,chunk_attempt:attempt});}
+        job.prioritize(job.centers);
         Ok(job)
     }
     fn error(&mut self,message:String){self.errors=self.errors.saturating_add(1);tracing::warn!("MinedMap offline: {message}");if self.failed.len()<65536{self.failed.push(message.clone());}self.last_error=Some(message);}
@@ -90,7 +91,7 @@ impl Job{
                     self.source_chunks+=slots.len() as u64;
                     // Each region is processed in contiguous 4x4 chunk tiles, starting nearest the spawn.
                     let (sx,sz)=self.centers[input.dim].unwrap_or((0,0));
-                    slots.sort_by_key(|s|{let x=i32::from(*s%32);let z=i32::from(*s/32);let tx=input.x*8+x.div_euclid(4);let tz=input.z*8+z.div_euclid(4);let dx=i64::from(tx-sx.div_euclid(4));let dz=i64::from(tz-sz.div_euclid(4));{let gx=tx.div_euclid(2);let gz=tz.div_euclid(2);let px=gx-sx.div_euclid(8);let pz=gz-sz.div_euclid(8);(i64::from(px)*i64::from(px)+i64::from(pz)*i64::from(pz),gx,gz,dx*dx+dz*dz,tx,tz,z.rem_euclid(4),x.rem_euclid(4))}});
+                    slots.sort_by_key(|s|{let x=i32::from(*s%32);let z=i32::from(*s/32);let tx=input.x*8+x.div_euclid(4);let tz=input.z*8+z.div_euclid(4);let dx=i64::from(tx-sx.div_euclid(4));let dz=i64::from(tz-sz.div_euclid(4));{let gx=tx.div_euclid(2);let gz=tz.div_euclid(2);let px=gx-sx.div_euclid(8);let pz=gz-sz.div_euclid(8);(i64::from(px).abs().max(i64::from(pz).abs()),gx,gz,dx.abs().max(dz.abs()),tx,tz,z.rem_euclid(4),x.rem_euclid(4))}});
                     self.current=Some(Current{input,indices:slots.into_iter().map(usize::from).collect(),chunk_attempt:0});
                 },Ok(_)=>self.retry(input,"Invalid saved chunk slot".into()),Err(e)=>self.retry(input,api_error(e)),
             }return false;
@@ -134,10 +135,19 @@ fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y
     let (chunk,_unknown)=world::chunk::Chunk::new(data,blocks,biomes).map_err(fail)?;
     let mut layer=LayerData::default();let mut list:Vec<Biome>=Vec::new();let names=&mut scratch.names;let surface_names=&mut scratch.surface_names;let mut gap=[key.dim!=1;256];let mut complete=[false;256];let mut pending:Vec<LayerBlockCoords>=BlockZ::iter().flat_map(|z|BlockX::iter().map(move |x|LayerBlockCoords{x,z})).collect();let mut previous_y=if key.dim==1{Some(nether_y.div_euclid(16)+1)}else{None};
     let air=[blocks.get("minecraft:air"),blocks.get("minecraft:cave_air"),blocks.get("minecraft:void_air")];
+    let mut ceiling=Vec::new();
     for section in chunk.sections().rev(){
         let sy=section.y.0;let section_index=match &data.chunk{de::ChunkVariant::V1_18{sections,..}=>sections.iter().position(|s|s.y==sy),_=>None};if key.dim==1&&sy>nether_y.div_euclid(16){continue;}if key.dim==1&&previous_y.is_some_and(|p|p>sy+1){gap.fill(true);}previous_y=Some(sy);
         for y in BlockY::iter().rev(){let height=BlockHeight::new(section.y,y).map_err(fail)?;if key.dim==1&&height.0>nether_y{continue;}
             for &xz in &pending{let x=xz.x;let z=xz.z;let i=xz.offset();let coords=SectionBlockCoords{xz,y};let block=section.section.block_at(coords).map_err(fail)?;
+                if key.dim==1&&height.0==nether_y&&!gap[i]{
+                    if let Some(b)=block.filter(|b|!air.iter().flatten().any(|a|std::ptr::eq(*b,*a))){
+                        let biome=*section.biomes.biome_at(section.y,coords).map_err(fail)?;
+                        let bn=biome_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default().to_owned();
+                        let sn=block_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default().to_owned();
+                        ceiling.push((xz,b.block_color,biome,bn,sn,height,section.block_light.block_light_at(coords)));
+                    }
+                }
                 if !gap[i]{if block.is_some_and(|b|air.iter().flatten().any(|a|std::ptr::eq(b,*a))){gap[i]=true;}else{continue;}}
                 if let Some(b)=block.filter(|b|b.block_color.is(BlockFlag::Opaque)){
                     if layer.blocks[xz].is_none(){layer.blocks[xz]=Some(b.block_color);let biome=*section.biomes.biome_at(section.y,coords).map_err(fail)?;let idx=if let Some(i)=list.iter().position(|v|*v==biome){i}else{list.push(biome);list.len()-1};layer.biomes[xz]=NonZeroU16::new((idx+1) as u16);names[i].push_str(biome_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default());if atlas.scale()>1{surface_names[i].push_str(block_name(data,section_index,height.0,x.0 as usize,z.0 as usize).unwrap_or_default());}}
@@ -148,6 +158,12 @@ fn render(data:&de::Chunk,key:Key,blocks:&BlockTypes,biomes:&BiomeTypes,nether_y
             if pending.is_empty(){break;}
         }
         if pending.is_empty(){break;}
+    }
+    for (xz,color,biome,bn,sn,height,light) in ceiling{
+        let i=xz.offset();if gap[i]||layer.blocks[xz].is_some(){continue;}
+        layer.blocks[xz]=Some(color);layer.depths[xz]=Some(height);layer.block_light[xz]=light;
+        let idx=if let Some(i)=list.iter().position(|v|*v==biome){i}else{list.push(biome);list.len()-1};
+        layer.biomes[xz]=NonZeroU16::new((idx+1) as u16);names[i].push_str(&bn);if atlas.scale()>1{surface_names[i].push_str(&sn);}
     }
     let coords=ChunkCoords{x:ChunkX::new(key.x.rem_euclid(32)),z:ChunkZ::new(key.z.rem_euclid(32))};let mut region=ProcessedRegion::default();region.biome_list=list;region.chunks[coords]=Some(Box::new(ProcessedChunk{blocks:layer.blocks,biomes:layer.biomes,depths:layer.depths}));
     let map=render_map_chunk(&region,coords);let map=atlas.recipes(map,&region.chunks[coords].as_ref().expect("inserted chunk"),surface_names);let light=render_chunk_lightmap(layer.block_light);Ok((map,DynamicImage::ImageLumaA8(light).to_rgba8()))
