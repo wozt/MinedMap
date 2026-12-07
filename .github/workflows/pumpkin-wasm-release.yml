@@ -37,6 +37,8 @@ jobs:
         run: node --check plugins/minedmap-pumpkin/src/preview.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
+      - name: Validate repository texture atlas
+        run: python3 tools/validate_repository_atlas.py textures.json
       - name: Build locked WASM
         run: |
           bash plugins/minedmap-pumpkin/build.sh
