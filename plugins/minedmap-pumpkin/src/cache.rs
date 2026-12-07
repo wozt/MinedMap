@@ -201,7 +201,7 @@ impl Cache{
         // Simulate old redundant public Z1 and reduced images; neither is authoritative.
         atomic(&c.published.public_image(k,false),&expected[0]).unwrap();
         let stale=c.published.work(k).join("0_0.reduced.map.webp");atomic(&stale,b"obsolete").unwrap();
-        drop(c);let mut c=Cache::open(&root,"test",127).unwrap();assert!(c.dirty.is_empty());assert_eq!(c.count(0),1);
+        drop(c);let c=Cache::open(&root,"test",127).unwrap();assert!(c.dirty.is_empty());assert_eq!(c.count(0),1);
         fs::remove_file(c.published.public_image(k,false)).unwrap();fs::remove_file(stale).unwrap();
         for l in 1..=9{assert_eq!(c.published().image(0,l,0,0,false).unwrap(),expected[(l-1) as usize]);}
         // Recover a missing parent using only full-size lossless children.
