@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict');
+const fs=require('node:fs');const path=require('node:path');
+const s=fs.readFileSync(path.join(__dirname,'../plugins/minedmap-pumpkin/src/preview.js'),'utf8');
+const fn=s.match(/function transitionRect\(old,c\)\{[^\n]+\}/)[0];
+const rect=new Function('old','c','const TILE=512;'+fn+';return transitionRect(old,c)');
+assert.deepEqual(rect({x:-1,y:-1,z:0},{x:-1,y:-1,z:1}),[256,256,256,256,0,0,512,512]);
+assert.deepEqual(rect({x:-1,y:-1,z:1},{x:-1,y:-1,z:0}),[0,0,512,512,256,256,256,256]);
+assert.equal(rect({x:4,y:4,z:0},{x:0,y:0,z:1}),null);
+assert.ok(s.includes("parsed.level===2&&parsed.kind==='map.webp'"));
+assert.ok(s.includes('releaseTransition(sources)'));
+assert.ok(!s.includes('Z1_TTL')&&!s.includes('browserMapCache'));
+console.log('0050 transition geometry and Z2 dispatch passed');

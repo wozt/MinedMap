@@ -39,6 +39,8 @@ jobs:
         run: node tools/test_minedmap_z1_0047.js
       - name: Z123 virtual browser regression
         run: node tools/test_minedmap_z123_0048.js
+      - name: Z12 visible transition regression
+        run: node tools/test_minedmap_z12_0050.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

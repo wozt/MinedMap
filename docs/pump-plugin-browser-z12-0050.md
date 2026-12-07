@@ -1,0 +1,2 @@
+# 0050
+Z1/Z2 use the same compact recipes. Z3–Z9 are public lossless WebP. Existing maps-v4 recipes and checkpoints are unchanged. Cache::open detects missing Z3 images and queues their reconstruction. During physical zoom changes visible old canvases are copied synchronously into new tile canvases and immediately freed; replacements are painted as they arrive. No TTL or offscreen bitmap cache. Gameplay scheduling unchanged.
