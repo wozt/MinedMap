@@ -1,0 +1,2 @@
+# 0054 configuration
+The plugin creates config.ini, migrating valid legacy config.json quality. INI is authoritative thereafter. Interface settings are hot-loaded, and visibility never deletes data. Nether height changes wait until the current offline job finishes and rendering is unpaused; only Nether cache is cleared and rebuilt. Existing caches without a marker are assumed to use Y=75 (0053 default). Statistics checkbox overrides the current browser session; server default changes reset it. No persistent intermediate maps are introduced.

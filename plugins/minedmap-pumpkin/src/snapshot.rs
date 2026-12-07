@@ -107,7 +107,7 @@ impl Work {
 }
 
 pub struct Capture {
-    pub budget:usize, radius:i32, refresh:u64, nether_y:i32, root:PathBuf, world:Option<String>,
+    pub budget:usize, radius:i32, refresh:u64, nether_y:i32, settings:crate::cache::Settings, settings_error:Option<String>, root:PathBuf, world:Option<String>,
     pub cache:Option<Cache>, pub status:&'static str, pub tick:u64, pub centers:[Option<(i32,i32)>;3],spawn_centers:[Option<(i32,i32)>;3],
     changed:std::collections::BTreeMap<Key,u64>,live_forced:HashSet<Key>,last_report_completed:u64,
     work:Option<Work>, queue:VecDeque<Key>, attempted:HashMap<Key,u64>, names:HashMap<u16,(String,Option<BlockColor>)>,
@@ -121,18 +121,18 @@ impl Capture {
         let offline_budget=env_int("MINEDMAP_OFFLINE_CHUNKS_PER_TICK",8usize)?;let offline_ms=env_int("MINEDMAP_OFFLINE_MS_PER_TICK",8u64)?;let zoom_interval=env_int("MINEDMAP_ZOOM_INTERVAL",1u64)?;if !(1..=20).contains(&zoom_interval){return Err("MINEDMAP_ZOOM_INTERVAL must be 1..20".into());}
         if !(1..=64).contains(&offline_budget)||!(1..=30).contains(&offline_ms){return Err("Invalid offline render budget".into());}
         let refresh=env_int("MINEDMAP_REFRESH_TICKS",1200u64)?;
-        let nether_y=env_int("MINEDMAP_NETHER_CEILING",75i32)?;
+        let settings=crate::cache::Settings::load(root)?;let nether_y=settings.nether_height;
         let fallback=(env_int("MINEDMAP_CHUNK_X",0i32)?,env_int("MINEDMAP_CHUNK_Z",0i32)?);
         if !(1..=128).contains(&budget)||!(0..=4).contains(&radius)||!(200..=72000).contains(&refresh)||!(16..=127).contains(&nether_y)||!valid(fallback.0,fallback.1) {return Err("Invalid MINEDMAP capture settings".into());}
         let world=match std::env::var("MINEDMAP_WORLD"){Ok(v) if !v.is_empty()=>Some(v),Ok(_)|Err(std::env::VarError::NotPresent)=>None,Err(e)=>return Err(e.to_string())};
         crate::cache::ensure_quality_config(root)?;
         let atlas=Atlas::load(&root.join("textures.json"))?;
-        Ok(Self{atlas,budget,radius,refresh,nether_y,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],changed:std::collections::BTreeMap::new(),live_forced:HashSet::new(),last_report_completed:0,work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v4.json").is_file(),rate:0.0,rate_sample:None})
+        Ok(Self{atlas,budget,radius,refresh,nether_y,settings,settings_error:None,root:root.to_owned(),world,cache:None,status:"initializing",tick:0,centers:[None;3],spawn_centers:[None;3],changed:std::collections::BTreeMap::new(),live_forced:HashSet::new(),last_report_completed:0,work:None,queue:VecDeque::new(),attempted:HashMap::new(),names:HashMap::new(),blocks:BlockTypes::default(),biomes:BiomeTypes::default(),fallback,online:0,matching:0,probes:0,misses:0,completed:0,offline:None,last_offline:None,paused:false,offline_budget,offline_ms,zoom_interval,source_counts:[0;3],source_error:Some("Waiting for world inventory".into()),players:serde_json::json!([]),mintps:18.0,restore_pending:root.join("render-job-v4.json").is_file(),rate:0.0,rate_sample:None})
     }
     pub fn status_json(&self)->serde_json::Value {
         let active=self.work.as_ref().map(|w|serde_json::json!({"dimension":DIMENSIONS[w.key.dim],"x":w.key.x,"z":w.key.z,"columns":w.column,"total":256}));
         let dims:Vec<_>=DIMENSIONS.iter().enumerate().map(|(i,d)|serde_json::json!({"id":d,"count":self.cache.as_ref().map_or(0,|c|c.count(i)),"regions":self.cache.as_ref().map_or(0,|c|c.region_count(i)),"center":self.centers[i].or_else(||self.cache.as_ref().and_then(|c|c.center(i)))})).collect();
-        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0053","navigation_patch":"0053","nether_ceiling":self.nether_y,"architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
+        serde_json::json!({"status":self.status,"world":self.world,"active":active,"dimensions":dims,"queue":self.queue.len(),"budget":self.budget,"ui_version":"0054","navigation_patch":"0053","config_patch":"0054","interface":self.settings.interface_json(),"settings_error":self.settings_error,"nether_requested":self.settings.nether_height,"nether_ceiling":self.nether_y,"architecture":"blocks-v4","render_patch":"0038","image_patch":"0051","image_codec":"webp-configurable","webp_quality":self.cache.as_ref().map(|c|c.quality_label()),"z1_codec":"browser-z12","atlas_id":self.cache.as_ref().map(|c|c.published().atlas_id()),"z2plus_codec":"browser-z2;webp-configurable-z3-z9","resampling":"nearest","live_pending":self.changed.len(),"live_queue":self.queue.len(),"live_completed":self.completed,"zoom_levels":9,"tile_size":512,"performance_patch":"0032","zoom_interval":self.zoom_interval,"zoom":self.cache.as_ref().map(|c|c.zoom_diagnostics()),"mintps":self.mintps,"render_rate":self.rate,"restore_pending":self.restore_pending,"offline_sources":{"overworld":self.source_counts[0],"the_nether":self.source_counts[1],"the_end":self.source_counts[2]},"players":self.players,"texture_patch":"0041","texture_pixels_per_block":self.atlas.scale(),"texture_count":self.atlas.len(),"texture_source":self.atlas.source(),"cache_ready":self.cache.is_some(),"snapshot_ready":self.source_error.is_none(),"source_error":self.source_error,"source_backend":"pumpkin-saved-world","paused":self.paused,"offline_budget":self.offline_budget,"offline_ms":self.offline_ms,"offline":self.offline.as_ref().map(Job::status),"last_offline":self.last_offline,"legacy_pending":self.cache.as_ref().map_or(0,Cache::legacy_count),"online_players":self.online,"matching_players":self.matching,"chunk_probes":self.probes,"chunk_misses":self.misses,"completed":self.completed})
     }
     fn atomic_json(&self,name:&str,v:&serde_json::Value)->Result<(),String>{
         use std::io::Write;
@@ -231,14 +231,29 @@ impl Capture {
             let Some(id)=self.world.as_deref() else {self.status="waiting_for_world";return;};
             if !worlds.iter().any(|w|w.get_id()==id){self.status="waiting_for_world";return;}
             for w in &worlds{if w.get_id()!=id{continue;}if let Some(dim)=dimension(&w.get_dimension()){let p=w.get_spawn_location().pos;let center=(p.x.div_euclid(16),p.z.div_euclid(16));self.spawn_centers[dim]=Some(center);self.centers[dim]=Some(center);}}
-            match Cache::open(&self.root,id,self.nether_y,self.atlas.clone()){Ok(c)=>{self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
+            match Cache::open(&self.root,id,self.nether_y,self.atlas.clone()){Ok(c)=>{match c.nether_height_marker(){Ok(y)=>self.nether_y=y,Err(e)=>{tracing::warn!("MinedMap Nether marker: {e}");self.status="cache_error";return;}}self.cache=Some(c);self.status="idle";},Err(e)=>{tracing::warn!("MinedMap cache: {e}");self.status="cache_error";return;}}
         }
-        if self.tick%20==1{if let Some(cache)=self.cache.as_mut(){cache.poll_quality();}}
+        if self.tick%20==1{match crate::cache::Settings::load(&self.root){Ok(v)=>{self.settings=v;self.settings_error=None;},Err(e)=>{self.settings_error=Some(e);}}if let Some(cache)=self.cache.as_mut(){cache.poll_quality();}}
         if self.tick%1200==1 || (self.source_error.is_some() && self.tick%100==0){
             if let Some(world)=self.world.as_deref(){match crate::offline::inventory(world){Ok(counts)=>{self.source_counts=counts;self.source_error=None;},Err(e)=>{self.source_error=Some(e);}}}
         }
         if self.restore_pending && (self.tick%100==1||self.tick%100==0){
             if let Some(world)=self.world.as_deref(){let result=(||->Result<(Job,bool),String>{let b=std::fs::read(self.root.join("render-job-v4.json")).map_err(|e|e.to_string())?;let v:serde_json::Value=serde_json::from_slice(&b).map_err(|e|e.to_string())?;Ok((Job::restore(world,&v)?,v["paused"].as_bool().unwrap_or(false)))})();match result{Ok((job,paused))=>{self.offline=Some(job);self.paused=paused;self.restore_pending=false;tracing::info!("MinedMap restored offline render");},Err(e)=>{self.status="waiting_for_checkpoint_sources";tracing::warn!("MinedMap restore: {e}");}}}
+        }
+        if self.tick%20==1&&!self.restore_pending&&self.offline.is_none()&&!self.paused&&self.settings.nether_height!=self.nether_y{
+            let wanted=self.settings.nether_height;
+            let result=(||->Result<(),String>{
+                let world=self.world.as_deref().ok_or("Missing world")?;
+                let mut job=Job::new(world,Some(1),None)?;job.prioritize(self.spawn_centers);
+                let cache=self.cache.as_mut().ok_or("Missing cache")?;cache.flush_pending()?;cache.clear_dim(1)?;
+                if self.work.as_ref().is_some_and(|w|w.key.dim==1){self.work=None;}
+                self.queue.retain(|k|k.dim!=1);self.changed.retain(|k,_|k.dim!=1);self.live_forced.retain(|k|k.dim!=1);self.attempted.retain(|k,_|k.dim!=1);
+                // Persist the replacement job before committing the height marker.
+                let checkpoint=job.checkpoint(world,false);self.atomic_json("render-job-v4.json",&checkpoint)?;
+                self.cache.as_ref().ok_or("Missing cache")?.set_nether_height_marker(wanted)?;
+                self.nether_y=wanted;self.offline=Some(job);self.last_offline=None;self.rate=0.0;self.rate_sample=None;
+                tracing::info!("MinedMap rebuilding Nether at Y={wanted}");Ok(())
+            })();if let Err(e)=result{self.settings_error=Some(e);}
         }
         if self.tick%20==1 {self.players=crate::players::snapshot(&server,self.world.as_deref());}
         let tps=server.get_tps();let healthy=!tps.is_finite()||tps<=0.0||tps>=self.mintps;

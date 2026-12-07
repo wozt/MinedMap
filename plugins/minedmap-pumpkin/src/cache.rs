@@ -43,14 +43,48 @@ fn parse_quality(v:&Value)->Result<u8,String>{
     let q=s.strip_prefix('q').and_then(|n|n.parse::<u8>().ok()).filter(|q|(70..=100).contains(q));
     q.filter(|q|s==format!("q{q}")).ok_or_else(||"webp_quality must be lossless or q70..q100".into())
 }
+#[derive(Clone,Debug,PartialEq)]
+pub struct Settings{
+    pub quality:u8,pub nether_height:i32,pub show_dimensions:[bool;3],pub show_stats:bool,
+    pub show_coordinates:bool,pub show_biome:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
+}
+impl Default for Settings{fn default()->Self{Self{quality:0,nether_height:75,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
+impl Settings{
+    pub fn parse(input:&str)->Result<Self,String>{
+        let mut v=Self::default();let mut section="";let mut seen=BTreeSet::new();
+        for (i,line) in input.lines().enumerate(){let line=line.trim();if line.is_empty()||line.starts_with(';')||line.starts_with('#'){continue;}
+            if let Some(s)=line.strip_prefix('[').and_then(|s|s.strip_suffix(']')){section=s.trim();continue;}
+            let (key,value)=line.split_once('=').ok_or_else(||format!("config.ini line {}: expected key=value",i+1))?;let key=key.trim();let value=value.trim();
+            if !seen.insert((section,key)){return Err(format!("Duplicate INI key {section}.{key}"));}
+            let boolean=||match value{"true"|"yes"|"1"=>Ok(true),"false"|"no"|"0"=>Ok(false),_=>Err(format!("Invalid boolean {section}.{key}"))};
+            let number=|lo:i32,hi:i32|value.parse::<i32>().ok().filter(|n|(lo..=hi).contains(n)).ok_or_else(||format!("{section}.{key} must be {lo}..{hi}"));
+            match (section,key){
+                ("render","webp_quality")=>v.quality=parse_quality(&json!({"webp_quality":value}))?,
+                ("render","nether_height")=>v.nether_height=number(16,127)?,
+                ("dimensions","show_overworld")=>v.show_dimensions[0]=boolean()?,
+                ("dimensions","show_nether")=>v.show_dimensions[1]=boolean()?,
+                ("dimensions","show_end")=>v.show_dimensions[2]=boolean()?,
+                ("interface","show_stats")=>v.show_stats=boolean()?,
+                ("interface","show_coordinates")=>v.show_coordinates=boolean()?,
+                ("interface","show_biome")=>v.show_biome=boolean()?,
+                ("interface","panel_opacity")=>v.panel_opacity=number(50,100)? as u8,
+                ("overlay","text_size")=>v.text_size=number(10,36)? as u8,
+                ("overlay","text_color")=>{if value.len()!=7||!value.starts_with('#')||!value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit){return Err("text_color must be #RRGGBB".into());}v.text_color=value.into();},
+                _=>return Err(format!("Unknown INI setting {section}.{key}")),
+            }
+        }Ok(v)
+    }
+    pub fn interface_json(&self)->Value{json!({"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
+    pub fn load(root:&Path)->Result<Self,String>{ensure_quality_config(root)?;read_settings(&root.join("config.ini"))}
+}
+fn read_settings(path:&Path)->Result<Settings,String>{let b=read_limited(path,16384)?;Settings::parse(std::str::from_utf8(&b).map_err(err)?)}
 pub fn ensure_quality_config(root:&Path)->Result<(),String>{
-    let path=root.join("config.json");
-    if !path.exists(){atomic(&path,b"{\n    \"webp_quality\": \"lossless\"\n}\n")?;}
-    Ok(())
+    let path=root.join("config.ini");if !path.exists(){
+        let old=root.join("config.json");let q=if old.exists(){let v:Value=serde_json::from_slice(&read_limited(&old,16384)?).map_err(err)?;parse_quality(&v)?}else{0};
+        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\npanel_opacity = 75\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
+    }Ok(())
 }
-fn read_quality(path:&Path)->Result<u8,String>{
-    let v:Value=serde_json::from_slice(&read_limited(path,16384)?).map_err(err)?;parse_quality(&v)
-}
+fn read_quality(path:&Path)->Result<u8,String>{Ok(read_settings(path)?.quality)}
 fn encode_map(img:&RgbaImage,q:u8)->Result<Vec<u8>,String>{
     if q==0{return lossless(img);}
     if !valid_quality(q){return Err("Invalid WebP quality".into());}
@@ -142,7 +176,7 @@ pub struct Cache{config_path:PathBuf,quality:u8,config_error:Option<String>,map_
 impl Cache{
     pub fn open(root:&Path,world:&str,_nether_y:i32,atlas:Atlas)->Result<Self,String>{
         if world.is_empty()||world.len()>100||world=="."||world==".."||world.contains('/')||world.contains('\\')||world.contains('\0'){return Err("Invalid world ID".into());}
-        ensure_quality_config(root)?;let config_path=root.join("config.json");let quality=read_quality(&config_path)?;
+        ensure_quality_config(root)?;let config_path=root.join("config.ini");let quality=read_quality(&config_path)?;
         let atlas_id=atlas.fingerprint();let root=root.join("maps-v4").join(world).join(format!("{atlas_id:016x}"));let mut c=Self{config_path,quality,config_error:None,map_work:BTreeMap::new(),published:Published{atlas,atlas_id,root,versions:BTreeMap::new(),qualities:BTreeMap::new(),bases:BTreeMap::new()},pending:None,dirty:BTreeSet::new(),queue:VecDeque::new(),regions:std::array::from_fn(|_|BTreeMap::new()),counts:[0;3],built:0,errors:0,last_error:None,base_commits:0,parent_updates:BTreeMap::new(),coalesced:0};
         for dim in 0..3{for level in 1..=MAX_LEVEL{let sample=TileKey{dim,level,x:0,z:0};let dir=c.published.work(sample);fs::create_dir_all(&dir).map_err(err)?;fs::create_dir_all(c.published.dir(sample)).map_err(err)?;
             for e in fs::read_dir(&dir).map_err(err)?{let e=e.map_err(err)?;if !e.file_type().map_err(err)?.is_file(){continue;}let name=e.file_name();let Some(name)=name.to_str()else{continue;};if level>=2&&name.strip_suffix(".sample.webp").and_then(parse_stem).is_some(){fs::remove_file(e.path()).map_err(err)?;continue;}let Some((stem,ext))=name.rsplit_once('.')else{continue;};let Some((x,z))=parse_stem(stem)else{continue;};let k=TileKey{dim,level,x,z};if !k.valid(){continue;}
@@ -225,6 +259,8 @@ impl Cache{
         }
         self.map_work.insert(k.level,work);Ok(None)
     }
+    pub fn nether_height_marker(&self)->Result<i32,String>{let p=self.published.root.join("nether-height.txt");if !p.exists(){return Ok(75);}let b=read_limited(&p,32)?;std::str::from_utf8(&b).map_err(err)?.trim().parse::<i32>().ok().filter(|n|(16..=127).contains(n)).ok_or_else(||"Invalid Nether height marker".into())}
+    pub fn set_nether_height_marker(&self,y:i32)->Result<(),String>{atomic(&self.published.root.join("nether-height.txt"),y.to_string().as_bytes())}
     pub fn quality_label(&self)->String{quality_label(self.quality)}
     pub fn poll_quality(&mut self){
         let result=read_quality(&self.config_path);
@@ -296,20 +332,26 @@ impl Cache{
         drop(c);let c=Cache::open(&root,"test",127,atlas).unwrap();assert_eq!(c.count(0),1);assert!(c.dirty.is_empty());assert_eq!(c.published().biome(key,0,0).as_deref(),Some("minecraft:plains"));
         let z3=TileKey{dim:0,level:3,x:-1,z:-1};fs::remove_file(c.published.public_image(z3,false)).unwrap();let k=TileKey{dim:0,level:2,x:-1,z:-1};fs::remove_file(c.published.public_image(k,true)).unwrap();let legacy=c.published.work(k).join(format!("{}.sample.webp",k.stem()));fs::write(&legacy,b"legacy").unwrap();drop(c);let mut c=Cache::open(&root,"test",127,Atlas::empty_for_test()).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert!(c.published.public_image(k,true).is_file());assert!(!legacy.exists());assert!(c.published().image(0,3,-1,-1,false).is_some());assert_eq!(unpack_recipes(&c.published().blocks(0,-1,-1).unwrap()).unwrap(),raw);records[2]=99;c.save(key,&records,&light,&grid).unwrap();c.flush_pending().unwrap();assert_eq!(c.count(0),1);assert_eq!(c.dirty.len(),8);drop(c);let mut c=Cache::open(&root,"test",127,Atlas::empty_for_test()).unwrap();for _ in 0..30{c.zoom_step();}assert!(c.dirty.is_empty());assert_eq!(c.clear_dim(0).unwrap(),9);fs::remove_dir_all(root).unwrap();
     }
+    #[test]fn settings_0054(){
+        let root=temp();atomic(&root.join("config.json"),b"{\"webp_quality\":\"q99\"}").unwrap();
+        let v=Settings::load(&root).unwrap();assert_eq!(v.quality,99);assert_eq!(v.nether_height,75);assert_eq!(v.show_dimensions,[true;3]);assert!(root.join("config.ini").exists());
+        let v=Settings::parse("[render]\nnether_height=65\n[dimensions]\nshow_nether=false\n[overlay]\ntext_color=#FF00AA\n").unwrap();assert_eq!(v.nether_height,65);assert!(!v.show_dimensions[1]);assert_eq!(v.text_color,"#FF00AA");
+        assert!(Settings::parse("[interface]\npanel_opacity=49").is_err());assert!(Settings::parse("[overlay]\ntext_color=red").is_err());assert!(Settings::parse("[render]\nwebp_quality=q69").is_err());fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn quality_0051(){
         let root=temp();let key=Key{dim:0,x:0,z:0};let atlas=Atlas::empty_for_test();let mut c=Cache::open(&root,"quality",127,atlas.clone()).unwrap();
-        assert_eq!(c.quality_label(),"lossless");assert_eq!(read_quality(&root.join("config.json")).unwrap(),0);
+        assert_eq!(c.quality_label(),"lossless");assert_eq!(read_quality(&root.join("config.ini")).unwrap(),0);
         let mut raw=vec![0;256*11];for (i,p) in raw.chunks_exact_mut(11).enumerate(){p[2..6].copy_from_slice(&[i as u8,120,40,255]);p[6..10].copy_from_slice(&1f32.to_le_bytes());}
         let light=RgbaImage::new(16,16);let grid=vec!["minecraft:plains".to_owned();256];c.save(key,&raw,&light,&grid).unwrap();c.flush_pending().unwrap();for _ in 0..100{c.zoom_step();}assert!(c.dirty.is_empty());
         let blocks=c.published.blocks(0,0,0).unwrap();let exact:Vec<_>=(3..=9).map(|l|c.published.image(0,l,0,0,false).unwrap()).collect();
         for q in ["q95","q70","q100","lossless"]{
-            atomic(&root.join("config.json"),format!("{{\"webp_quality\":\"{q}\"}}").as_bytes()).unwrap();c.poll_quality();assert_eq!(c.quality_label(),q);assert_eq!(c.dirty.len(),7);
+            atomic(&root.join("config.ini"),format!("[render]\nwebp_quality = {q}\n").as_bytes()).unwrap();c.poll_quality();assert_eq!(c.quality_label(),q);assert_eq!(c.dirty.len(),7);
             for _ in 0..100{c.zoom_step();}assert!(c.dirty.is_empty());assert_eq!(c.published.blocks(0,0,0).unwrap(),blocks);
             for l in 3..=9{let k=TileKey{dim:0,level:l,x:0,z:0};assert_eq!(c.published.qualities[&k],c.quality);assert!(!c.published.work(k).join("0_0.sample.webp").exists());if q=="lossless"{assert_eq!(c.published.image(0,l,0,0,false).unwrap(),exact[(l-3) as usize]);}}
             drop(c);c=Cache::open(&root,"quality",127,atlas.clone()).unwrap();assert!(c.dirty.is_empty());
         }
-        atomic(&root.join("config.json"),b"{\"webp_quality\":\"q69\"}").unwrap();c.poll_quality();assert_eq!(c.quality_label(),"lossless");assert!(c.dirty.is_empty());assert!(c.config_error.is_some());
-        atomic(&root.join("config.json"),b"{\"webp_quality\":\"q99\"}").unwrap();c.poll_quality();drop(c);let mut c=Cache::open(&root,"quality",127,atlas).unwrap();assert_eq!(c.dirty.len(),7);for _ in 0..100{c.zoom_step();}assert!(c.dirty.is_empty());
+        atomic(&root.join("config.ini"),b"[render]\nwebp_quality = q69\n").unwrap();c.poll_quality();assert_eq!(c.quality_label(),"lossless");assert!(c.dirty.is_empty());assert!(c.config_error.is_some());
+        atomic(&root.join("config.ini"),b"[render]\nwebp_quality = q99\n").unwrap();c.poll_quality();drop(c);let mut c=Cache::open(&root,"quality",127,atlas).unwrap();assert_eq!(c.dirty.len(),7);for _ in 0..100{c.zoom_step();}assert!(c.dirty.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]fn sparse_fallback_0053(){
