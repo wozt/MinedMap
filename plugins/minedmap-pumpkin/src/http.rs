@@ -1,7 +1,7 @@
 //! Bounded nonblocking HTTP/1.1 listener. No filesystem routes.
 use std::{io::{self, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}};
 
-const MAX_CLIENTS: usize = 32;
+const MAX_CLIENTS: usize = 128;
 const MAX_HEADER: usize = 8192;
 const MAX_AGE: u64 = 1200;
 const WRITE_BUDGET: usize = 262144;
@@ -88,12 +88,15 @@ impl HttpServer {
         listener.set_nonblocking(true)?;
         Ok(Self { listener, clients: Vec::new(), tick: 0 })
     }
-    pub fn poll(&mut self, mut route: impl FnMut(&str) -> Response) {
+    pub fn poll(&mut self, route: impl FnMut(&str) -> Response) {
+        self.poll_limits(MAX_CLIENTS,32,route);
+    }
+    pub fn poll_limits(&mut self,max_clients:usize,accept_per_cycle:usize,mut route:impl FnMut(&str)->Response){
         self.tick = self.tick.saturating_add(1);
         let now = self.tick;
         // Bound accepts, allocations and bytes per tick; never wait for clients.
-        for _ in 0..12 {
-            if self.clients.len() >= MAX_CLIENTS { break; }
+        for _ in 0..accept_per_cycle.clamp(1,128) {
+            if self.clients.len() >= max_clients.clamp(1,512) { break; }
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     if stream.set_nonblocking(true).is_ok() {

@@ -46,9 +46,9 @@ fn parse_quality(v:&Value)->Result<u8,String>{
 #[derive(Clone,Debug,PartialEq)]
 pub struct Settings{
     pub quality:u8,pub nether_height:i32,pub show_dimensions:[bool;3],pub show_stats:bool,
-    pub show_coordinates:bool,pub show_biome:bool,pub show_prediction_debug:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
+    pub max_clients:usize,pub accept_per_cycle:usize,pub parallel_loads:usize,pub show_coordinates:bool,pub show_biome:bool,pub show_prediction_debug:bool,pub panel_opacity:u8,pub text_color:String,pub text_size:u8,
 }
-impl Default for Settings{fn default()->Self{Self{quality:0,nether_height:75,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,show_prediction_debug:false,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
+impl Default for Settings{fn default()->Self{Self{quality:0,nether_height:75,max_clients:128,accept_per_cycle:32,parallel_loads:32,show_dimensions:[true;3],show_stats:true,show_coordinates:true,show_biome:true,show_prediction_debug:false,panel_opacity:75,text_color:"#FF00AA".into(),text_size:18}}}
 #[cfg(test)]
 #[test]
 fn prediction_debug_setting_0056(){
@@ -68,6 +68,9 @@ impl Settings{
             let boolean=||match value{"true"|"yes"|"1"=>Ok(true),"false"|"no"|"0"=>Ok(false),_=>Err(format!("Invalid boolean {section}.{key}"))};
             let number=|lo:i32,hi:i32|value.parse::<i32>().ok().filter(|n|(lo..=hi).contains(n)).ok_or_else(||format!("{section}.{key} must be {lo}..{hi}"));
             match (section,key){
+                ("http","max_clients")=>v.max_clients=number(1,512)? as usize,
+                ("http","accept_per_cycle")=>v.accept_per_cycle=number(1,128)? as usize,
+                ("interface","parallel_loads")=>v.parallel_loads=number(1,128)? as usize,
                 ("render","webp_quality")=>v.quality=parse_quality(&json!({"webp_quality":value}))?,
                 ("render","nether_height")=>v.nether_height=number(16,127)?,
                 ("dimensions","show_overworld")=>v.show_dimensions[0]=boolean()?,
@@ -84,14 +87,14 @@ impl Settings{
             }
         }Ok(v)
     }
-    pub fn interface_json(&self)->Value{json!({"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"show_prediction_debug":self.show_prediction_debug,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
+    pub fn interface_json(&self)->Value{json!({"parallel_loads":self.parallel_loads,"show_dimensions":self.show_dimensions,"show_stats":self.show_stats,"show_coordinates":self.show_coordinates,"show_biome":self.show_biome,"show_prediction_debug":self.show_prediction_debug,"panel_opacity":self.panel_opacity,"text_color":self.text_color,"text_size":self.text_size})}
     pub fn load(root:&Path)->Result<Self,String>{ensure_quality_config(root)?;read_settings(&root.join("config.ini"))}
 }
 fn read_settings(path:&Path)->Result<Settings,String>{let b=read_limited(path,16384)?;Settings::parse(std::str::from_utf8(&b).map_err(err)?)}
 pub fn ensure_quality_config(root:&Path)->Result<(),String>{
     let path=root.join("config.ini");if !path.exists(){
         let old=root.join("config.json");let q=if old.exists(){let v:Value=serde_json::from_slice(&read_limited(&old,16384)?).map_err(err)?;parse_quality(&v)?}else{0};
-        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\nshow_prediction_debug = false\npanel_opacity = 75\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
+        let text=format!("; MinedMap settings. Edit and save.\n[render]\nwebp_quality = {}\nnether_height = 75\n\n[dimensions]\nshow_overworld = true\nshow_nether = true\nshow_end = true\n\n[interface]\nshow_stats = true\nshow_coordinates = true\nshow_biome = true\nshow_prediction_debug = false\nparallel_loads = 32\npanel_opacity = 75\n\n[http]\nmax_clients = 128\naccept_per_cycle = 32\n\n[overlay]\ntext_color = #FF00AA\ntext_size = 18\n",quality_label(q));atomic(&path,text.as_bytes())?;
     }Ok(())
 }
 fn read_quality(path:&Path)->Result<u8,String>{Ok(read_settings(path)?.quality)}
@@ -410,4 +413,15 @@ impl Cache{
         c.clear_dim(0).unwrap();assert!(c.published.subtrees.is_empty());fs::remove_dir_all(root).unwrap();
     }
     #[test]fn negative_and_levels(){let k=Key{dim:0,x:-1,z:-5};assert_eq!((k.tile().x,k.tile().z,k.slot()),(-1,-2,15));let mut t=k.tile();for level in 1..=9{assert_eq!(t.level,level);assert!(t.valid());if level<9{t=t.parent().unwrap();}}assert!(t.parent().is_none());}
+}
+
+#[cfg(test)]
+#[test]
+fn http_settings_0060(){
+    let v=Settings::parse("").unwrap();assert_eq!((v.max_clients,v.accept_per_cycle,v.parallel_loads),(128,32,32));
+    let v=Settings::parse("[http]\nmax_clients=64\naccept_per_cycle=16\n[interface]\nparallel_loads=12").unwrap();
+    assert_eq!((v.max_clients,v.accept_per_cycle,v.parallel_loads),(64,16,12));
+    assert_eq!(v.interface_json()["parallel_loads"],12);
+    assert!(Settings::parse("[http]\nmax_clients=0").is_err());
+    assert!(Settings::parse("[interface]\nparallel_loads=129").is_err());
 }

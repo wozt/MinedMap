@@ -80,6 +80,7 @@ function paintRingDebug(layer){if(!debugOn)return;
 }
 
 function applyInterface(v){if(!v)return;
+ const limit=Number(v.parallel_loads);if(Number.isInteger(limit)&&limit>=1&&limit<=128){IO_LIMIT=limit;PREFETCH_CONCURRENCY=limit;pump();}
  debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setRingDebug(false);
  enabledDimensions=v.show_dimensions.map(Boolean);const any=enabledDimensions.some(Boolean);
  for(const b of document.querySelectorAll('[data-dim]'))b.hidden=!enabledDimensions[dimensionIds.indexOf(b.dataset.dim)];
@@ -92,7 +93,7 @@ function applyInterface(v){if(!v)return;
  const overlay=document.getElementById('map-overlay');overlay.style.color=v.text_color;overlay.style.fontSize=v.text_size+'px';
 }
 
-// 0059: bound both header and body reads. Abort obsolete requests, too.
+// 0060: bound both header and body reads. Abort obsolete requests, too.
 const HTTP_TIMEOUT=8000;
 async function httpRead(path,kind,signal,ms=HTTP_TIMEOUT){
  const controller=new AbortController(),abort=()=>controller.abort();let timedOut=false;
@@ -128,7 +129,7 @@ async function composeLevel(parsed,signal){const factor=1<<(parsed.level-1);cons
 async function browserBitmap(url,signal){const parsed=parseTile(url);if(!parsed)throw Error('unparsed tile');if(parsed.level===1&&parsed.kind==='blocks.bin')return z1Bitmap(url,signal);if(parsed.level===2&&parsed.kind==='map.webp')return composeLevel(parsed,signal);return createImageBitmap(await httpRead(url,'blob',signal));}
 
 // 0058: a single static ring, in its own physical tile coordinates.
-const IO_LIMIT=8,PREFETCH_CONCURRENCY=2;
+let IO_LIMIT=32,PREFETCH_CONCURRENCY=32;
 function containsCell(range,c){return c.x>=range.min.x&&c.x<=range.max.x&&c.y>=range.min.y&&c.y<=range.max.y;}
 function expandRange(range,n){return {min:{x:range.min.x-n,y:range.min.y-n},max:{x:range.max.x+n,y:range.max.y+n}};}
 function shrinkPixelRange(range,inset){const x=(range.max.x-range.min.x)*inset,y=(range.max.y-range.min.y)*inset;return {min:{x:range.min.x+x,y:range.min.y+y},max:{x:range.max.x-x,y:range.max.y-y}};}
@@ -143,7 +144,7 @@ function lodPlan(range,z){
  return {cells,levels:[z,coarse],ranges:[range,outer]};
 }
 
-// 0058: visible first, then the single coarse ring; 0059 restores 8 total / 2 peripheral.
+// 0058: visible first, then the single coarse ring; 0060 restores 8 total / 2 peripheral.
 const jobs=[];let active=0,activePeripheral=0;
 function pump(){
  for(let i=jobs.length-1;i>=0;i--)if(jobs[i].signal.aborted||jobs[i].priority()>1){const [j]=jobs.splice(i,1);j.reject(Error('obsolete'));}
@@ -166,15 +167,35 @@ function clearCell(item){cancel(item);item.canvas.getContext('2d').clearRect(0,0
 // 0055: breadth-first sparse recursion. A published tile is not a full mask.
 function fallbackRect(level,c,childLevel,x,z){const factor=2**(level-childLevel),side=TILE/factor;return [(x-c.x*factor)*side,(z-c.y*factor)*side,side,side];}
 function hasAlphaHole(data){for(let i=3;i<data.length;i+=4)if(data[i]===0)return true;return false;}
-async function walkFallback(root,{hasHole,draw,children,valid,onError=()=>{}}){
- const nodes=[root];let complete=true,rootOpaque=false;
- for(let i=0;i<nodes.length;i++){
-  if(!valid())throw Error('obsolete');const n=nodes[i];if(!hasHole(n))continue;
-  if(n[3]!=null){try{await draw(n);}catch(e){if(!valid())throw e;complete=false;onError(e,n);}}
-  if(!valid())throw Error('obsolete');const holes=hasHole(n);if(i===0)rootOpaque=!holes&&n[3]!=null;
-  if(holes&&n[0]>1){try{const next=await children(n);nodes.push(...next);}catch(e){if(!valid())throw e;complete=false;onError(e,n);}}
+// 0060: global breadth-first barrier across all roots in a batch.
+async function runWaves(entries){
+ let wave=entries.map(e=>({e,n:e.root}));
+ while(wave.length){
+  const next=await Promise.all(wave.map(async ({e,n})=>{
+   const o=e.options;
+   if(!o.valid()||!o.hasHole(n))return [];
+   if(n[3]!=null){try{await o.draw(n);}catch(err){if(!o.valid())return [];e.complete=false;o.onError?.(err,n);}}
+   if(!o.valid())return [];
+   const holes=o.hasHole(n);
+   if(n===e.root)e.rootOpaque=!holes&&n[3]!=null;
+   if(!holes||n[0]<=1)return [];
+   try{return (await o.children(n)).map(n=>({e,n}));}catch(err){if(o.valid()){e.complete=false;o.onError?.(err,n);}return [];}
+  }));
+  wave=next.flat();
  }
- return {complete,rootOpaque};
+}
+let wavePending=[],waveRunning=false,waveScheduled=false;
+function launchWaves(){
+ waveScheduled=false;if(waveRunning||!wavePending.length)return;
+ waveRunning=true;
+ const batch=wavePending;wavePending=[];
+ runWaves(batch).then(()=>{for(const e of batch)e.resolve({complete:e.complete,rootOpaque:e.rootOpaque});},err=>{for(const e of batch)e.reject(err);}).finally(()=>{waveRunning=false;if(wavePending.length)launchWaves();});
+}
+function walkFallback(root,options){
+ return new Promise((resolve,reject)=>{
+  wavePending.push({root,options,resolve,reject,complete:true,rootOpaque:false});
+  if(!waveScheduled&&!waveRunning){waveScheduled=true;queueMicrotask(launchWaves);}
+ });
 }
 function requestCell(layer,item,d,lit,revision,subtree){
  const {c,canvas}=item,level=4-c.z,version=`${subtree}/${lit}`,nativeVersion=`${revision}/${lit}`;
@@ -194,8 +215,8 @@ function requestCell(layer,item,d,lit,revision,subtree){
    children:([l,x,z])=>{if(!layer.isVisible(c)){deferredChildren=true;return Promise.resolve([]);}return fetchChildren(`/zoom-fallback/${d}/${l}/${x}/${z}/children.json`,signal,priority);},
    draw:async n=>{const [l,x,z,rev]=n,base=`/zoom-tile/${d}/${l}/${x}/${z}`,r=rect(n);let a=null,b=null;
     try{
-     a=await fetchTile(`${base}/${l===1?'blocks.bin':'map.webp'}?v=0058-${rev}`,signal,priority);
-     if(lit)b=await fetchTile(`${base}/light.webp?v=0058-${rev}`,signal,priority);
+     a=await fetchTile(`${base}/${l===1?'blocks.bin':'map.webp'}?v=0060-${rev}`,signal,priority);
+     if(lit)b=await fetchTile(`${base}/light.webp?v=0060-${rev}`,signal,priority);
      if(!valid())throw Error('obsolete');let img=a;
      // A light overlay may not turn a missing terrain pixel into opaque coverage.
      if(b){const sc=source.getContext('2d');sc.imageSmoothingEnabled=false;sc.globalCompositeOperation='source-over';sc.globalAlpha=1;sc.clearRect(0,0,TILE,TILE);sc.drawImage(a,0,0,TILE,TILE);sc.globalCompositeOperation='source-atop';sc.globalAlpha=.75;sc.drawImage(b,0,0,TILE,TILE);sc.globalAlpha=1;sc.globalCompositeOperation='source-over';img=source;}
@@ -278,19 +299,19 @@ const Terrain=L.GridLayer.extend({
   // Separate index requests for each physical level. Start native work before
   // waiting on any lower-resolution metadata. All bitmap I/O shares the same cap.
   for(const [physical,cells] of [...groups.entries()].sort((a,b)=>b[0]-a[0])){
-   if(physical!==z&&this.visiblePending())continue;
+   if(waveRunning||wavePending.length||this.visiblePending())continue;
    const xs=cells.map(v=>v.c.x),zs=cells.map(v=>v.c.y),level=4-physical;
    const data=await json(`/zoom-index/${dimension}/${level}/${Math.min(...xs)}/${Math.min(...zs)}/${Math.max(...xs)}/${Math.max(...zs)}.json`);
    if(this!==terrain||dimension!==dim||z!==this._tileZoom||this.disposing)return;if(data.limited)continue;
    const coverage=new Map((data.coverage||[]).map(([x,y,token,rev])=>[`${x}/${y}`,{token,rev}])),lit=light.checked;
    const range=projectRange(this.viewport(),z,physical),cx=(range.min.x+range.max.x)/2,cy=(range.min.y+range.max.y)/2,dist=c=>Math.hypot(c.x-cx,c.y-cy);
    cells.sort((a,b)=>this.rank(a.c)-this.rank(b.c)||dist(a.c)-dist(b.c));
-   let speculative=[...this.cells.values()].filter(v=>v.pending!==null&&!this.isVisible(v.c)).length;
+   
    for(const item of cells){const {c}=item;if(this.cells.get(this.key(c))!==item||!this.isWanted(c))continue;
     const info=coverage.get(`${c.x}/${c.y}`);if(!info){if(item.pending!==null||item.version!==null||item.fallback&&!item.provisional){clearCell(item);this.seedCell(item);}continue;}
     const pred=!this.isVisible(c);if(pred&&info.rev==null){if(item.pending!==null||item.version!==null||item.fallback)clearCell(item);continue;}
-    if(pred&&(this.visiblePending()||speculative>=PREFETCH_CONCURRENCY))continue;
-    const was=item.pending;requestCell(this,item,dimension,lit,info.rev,info.token);if(pred&&was===null&&item.pending!==null)speculative++;
+    if(pred&&(this.visiblePending()||waveRunning))continue;
+    requestCell(this,item,dimension,lit,info.rev,info.token);
    }
   }
   scheduleDebugPaint(this);
@@ -310,9 +331,9 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0059')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0060')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim)for(const item of terrain.cells.values())clearCell(item);}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;update();},100);});
 map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}update();});light.onchange=()=>{for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0059=true;
+window.__minedmapReady0060=true;

@@ -19,7 +19,7 @@ fn json(value:serde_json::Value)->Response{Response::new("200 OK","application/j
 fn route(capture:&Capture,path:&str)->Response{
     match path {
         "/"=>Response::new("200 OK","text/html; charset=utf-8",include_bytes!("preview.html").as_slice()),
-        "/preview-0059.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
+        "/preview-0060.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("preview.js").as_slice()),
         "/z1-atlas.bin"=>match capture.cache.as_ref(){Some(c)=>Response::new("200 OK","application/octet-stream",c.published().atlas_bytes()),None=>Response::text("503 Service Unavailable","Cache not ready")},
         "/z1-worker.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("z1-worker.js").as_slice()),
         "/leaflet.js"=>Response::new("200 OK","text/javascript; charset=utf-8",include_bytes!("../../../viewer/leaflet-1.9.4/leaflet.js").as_slice()),
@@ -68,7 +68,7 @@ impl Plugin for MinedMapPlugin{
         admin::register(&context,Arc::clone(&self.state))?;
         *self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?=Some(State{http,capture});
         let inbox=live_events::Inbox::default();live_events::register(&context,inbox.clone())?;
-        let shared=Arc::clone(&self.state);let id=context.schedule_repeating_task(20,1,move|server|{if let Ok(mut guard)=shared.try_lock(){if let Some(State{http,capture})=guard.as_mut(){http.poll(|path|route(capture,path));capture.accept_changes(&inbox);capture.step(server);}}});
+        let shared=Arc::clone(&self.state);let id=context.schedule_repeating_task(20,1,move|server|{if let Ok(mut guard)=shared.try_lock(){if let Some(State{http,capture})=guard.as_mut(){let (max_clients,accept_per_cycle)=capture.http_limits();http.poll_limits(max_clients,accept_per_cycle,|path|route(capture,path));capture.accept_changes(&inbox);capture.step(server);}}});
         *self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?=Some(id);Ok(())
     }
     fn on_unload(&self,_context:Context)->pumpkin_plugin_api::Result<()>{if let Some(id)=self.task.lock().map_err(|_|"MinedMap task lock poisoned".to_owned())?.take(){cancel_task(id);}if let Some(mut state)=self.state.lock().map_err(|_|"MinedMap state lock poisoned".to_owned())?.take(){state.capture.shutdown();}Ok(())}
