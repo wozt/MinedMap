@@ -1,0 +1,3 @@
+# 0064 — Coverage-based transition
+
+No elapsed-time expiry for zoom coverage. One bounded display canvas (4096 side, 4 Mi pixels) tracks disjoint unresolved rectangles. A subsequent zoom consolidates the unresolved snapshot and current eligible pixels before releasing the old backing store. Fully validated native tiles (including empty index results) erase corresponding rectangles; partial results render over the snapshot without discarding unresolved coverage. Out-of-view portions are clipped; an empty coverage set releases the canvas. The 0061 I/O scheduler and 0062 native retention are unchanged. During consolidation two bounded backing stores may briefly coexist. Browser validation remains required.

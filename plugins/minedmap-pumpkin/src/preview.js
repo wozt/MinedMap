@@ -257,7 +257,7 @@ function confirmEmpty(item,visible){
 const dimensionCounts=new Map();
 // 0063: one display-only snapshot, in world pixel coordinates at the old Z.
 // Never seed a native canvas with these pixels or consult it for coverage.
-const ZOOM_TRANSITION_MS=1500,ZOOM_TRANSITION_MAX_SIDE=4096,ZOOM_TRANSITION_MAX_PIXELS=4194304;
+const ZOOM_TRANSITION_MAX_SIDE=4096,ZOOM_TRANSITION_MAX_PIXELS=4194304;
 function zoomSnapshotGeometry(center,size,scale){
  const x=Math.floor(center.x-size.x/(2*scale)),y=Math.floor(center.y-size.y/(2*scale));
  const w=Math.ceil(center.x+size.x/(2*scale))-x,h=Math.ceil(center.y+size.y/(2*scale))-y;
@@ -270,12 +270,42 @@ function snapshotTileRect(snapshot,c){
  const scale=2**(snapshot.z-c.z);
  return [(c.x*TILE*scale-snapshot.x)*snapshot.sx,(c.y*TILE*scale-snapshot.y)*snapshot.sy,TILE*scale*snapshot.sx,TILE*scale*snapshot.sy];
 }
-function eraseSnapshotTile(snapshot,c){
- const [x,y,w,h]=snapshotTileRect(snapshot,c),l=Math.max(0,Math.floor(x)),t=Math.max(0,Math.floor(y)),r=Math.min(snapshot.canvas.width,Math.ceil(x+w)),b=Math.min(snapshot.canvas.height,Math.ceil(y+h));
- if(r>l&&b>t)snapshot.ctx.clearRect(l,t,r-l,b-t);
+function snapshotBounds(s,x,y,w,h){
+ // Shared rounded boundaries avoid erasing a neighbouring unresolved pixel.
+ const l=Math.max(0,Math.round(x)),t=Math.max(0,Math.round(y)),r=Math.min(s.canvas.width,Math.round(x+w)),b=Math.min(s.canvas.height,Math.round(y+h));
+ return r>l&&b>t?[l,t,r,b]:null;
+}
+function snapshotIntersection(a,b){
+ const r=[Math.max(a[0],b[0]),Math.max(a[1],b[1]),Math.min(a[2],b[2]),Math.min(a[3],b[3])];
+ return r[2]>r[0]&&r[3]>r[1]?r:null;
+}
+function snapshotSubtract(a,b){
+ const i=snapshotIntersection(a,b);if(!i)return [a];
+ return [[a[0],a[1],a[2],i[1]],[a[0],i[3],a[2],a[3]],[a[0],i[1],i[0],i[3]],[i[2],i[1],a[2],i[3]]].filter(r=>r[2]>r[0]&&r[3]>r[1]);
+}
+function snapshotAdd(s,r){
+ if(!r)return;let parts=[r];for(const old of s.remaining)parts=parts.flatMap(p=>snapshotSubtract(p,old));s.remaining.push(...parts);
+}
+function snapshotErase(s,r){
+ if(!r)return;
+ s.ctx.clearRect(r[0],r[1],r[2]-r[0],r[3]-r[1]);
+ s.remaining=s.remaining.flatMap(p=>snapshotSubtract(p,r));
+}
+function eraseSnapshotTile(s,c){snapshotErase(s,snapshotBounds(s,...snapshotTileRect(s,c)));}
+function snapshotClip(s,r){
+ if(!r){snapshotErase(s,[0,0,s.canvas.width,s.canvas.height]);return;}
+ for(const outside of snapshotSubtract([0,0,s.canvas.width,s.canvas.height],r))snapshotErase(s,outside);
+}
+function snapshotCarry(old,s){
+ if(!old||!old.remaining.length)return;
+ const scale=2**(s.z-old.z),x=(old.x*scale-s.x)*s.sx,y=(old.y*scale-s.y)*s.sy,w=old.w*scale*s.sx,h=old.h*scale*s.sy;
+ if(!snapshotBounds(s,x,y,w,h))return;
+ s.ctx.drawImage(old.canvas,x,y,w,h);
+ for(const r of old.remaining)snapshotAdd(s,snapshotBounds(s,x+r[0]*w/old.canvas.width,y+r[1]*h/old.canvas.height,(r[2]-r[0])*w/old.canvas.width,(r[3]-r[1])*h/old.canvas.height));
 }
 function snapshotSource(item,previous,wanted,lit){
- return item.canvas.width>0&&item.canvas.style.visibility!=='hidden'&&item.lit===lit&&item.version!==null&&!item.provisional&&((item.c.z===previous&&item.wasVisible===true)||wanted.has(lodKey(item.c)));
+ const native=item.c.z===previous&&item.wasVisible===true;
+ return item.canvas.width>0&&item.canvas.style.visibility!=='hidden'&&!item.provisional&&(native||wanted.has(lodKey(item.c)))&&(native&&item.empty||item.lit===lit&&(item.version!==null||item.fallback));
 }
 
 const Terrain=L.GridLayer.extend({
@@ -289,34 +319,47 @@ const Terrain=L.GridLayer.extend({
   });
  },
  dropZoomSnapshot(){
-  const snap=this.zoomSnapshot;if(!snap)return;this.zoomSnapshot=null;clearTimeout(snap.timer);snap.canvas.remove();snap.canvas.width=0;snap.canvas.height=0;
+  const snap=this.zoomSnapshot;if(!snap)return;this.zoomSnapshot=null;snap.canvas.remove();snap.canvas.width=0;snap.canvas.height=0;
  },
  startZoomSnapshot(center,zoom,previous,target){
-  this.dropZoomSnapshot();
-  if(this.disposing||!enabledDimensions.some(Boolean))return;
+  const old=this.zoomSnapshot;
+  if(this.disposing||!enabledDimensions.some(Boolean)){this.dropZoomSnapshot();return;}
   const geometry=zoomSnapshotGeometry(map.project(center,previous),map.getSize(),map.getZoomScale(zoom,previous));if(!geometry)return;
   const sources=[...this.cells.values()].filter(item=>snapshotSource(item,previous,this.lodWanted,light.checked)).sort((a,b)=>a.c.z-b.c.z);
-  if(!sources.length)return;
+  if(!old&&!sources.length)return;
   const canvas=document.createElement('canvas');canvas.width=geometry.width;canvas.height=geometry.height;
   Object.assign(canvas.style,{position:'absolute',pointerEvents:'none',imageRendering:'pixelated'});
   const ctx=canvas.getContext('2d');if(!ctx)return;ctx.imageSmoothingEnabled=false;
-  const snap={...geometry,z:previous,target,canvas,ctx,timer:null};let painted=false;
-  for(const item of sources){const [x,y,w,h]=snapshotTileRect(snap,item.c);if(x+w<=0||y+h<=0||x>=canvas.width||y>=canvas.height)continue;
-   if(item.c.z===previous&&item.wasVisible&&!item.nativeOnly)eraseSnapshotTile(snap,item.c);
-   ctx.drawImage(item.canvas,x,y,w,h);painted=true;
+  const snap={...geometry,z:previous,target,canvas,ctx,remaining:[]};
+  // Carry unresolved history before releasing its backing store. Current
+  // authoritative native tiles replace it, including transparent/empty areas.
+  snapshotCarry(old,snap);
+  for(const item of sources){
+   const rect=snapshotTileRect(snap,item.c),bounds=snapshotBounds(snap,...rect);if(!bounds)continue;
+   const authoritative=item.c.z===previous&&item.wasVisible&&(item.empty||item.version!==null&&!item.nativeOnly);
+   if(authoritative)snapshotErase(snap,bounds);
+   if(item.empty)continue;
+   ctx.drawImage(item.canvas,...rect);snapshotAdd(snap,bounds);
   }
-  if(!painted){canvas.width=canvas.height=0;return;}
-  const pane=map.getPane('minedmap-zoom-transition')||map.createPane('minedmap-zoom-transition');pane.style.zIndex='185';pane.style.pointerEvents='none';pane.append(canvas);
-  this.zoomSnapshot=snap;this.positionZoomSnapshot();
-  snap.timer=setTimeout(()=>{if(this.zoomSnapshot===snap)this.dropZoomSnapshot();},ZOOM_TRANSITION_MS);
+  if(snap.remaining.length){
+   const pane=map.getPane('minedmap-zoom-transition')||map.createPane('minedmap-zoom-transition');pane.style.zIndex='185';pane.style.pointerEvents='none';pane.append(canvas);
+   this.dropZoomSnapshot();this.zoomSnapshot=snap;this.positionZoomSnapshot();
+  }else{this.dropZoomSnapshot();canvas.width=canvas.height=0;}
  },
  positionZoomSnapshot(){
   const snap=this.zoomSnapshot;if(!snap)return;const scale=map.getZoomScale(map.getZoom(),snap.z),origin=map.getPixelOrigin();
   L.DomUtil.setPosition(snap.canvas,L.point(snap.x*scale,snap.y*scale).subtract(origin));snap.canvas.style.width=snap.w*scale+'px';snap.canvas.style.height=snap.h*scale+'px';
  },
+ clipZoomSnapshot(){
+  const snap=this.zoomSnapshot;if(!snap)return;
+  const center=map.project(map.getCenter(),snap.z),size=map.getSize(),scale=map.getZoomScale(map.getZoom(),snap.z),inset=debugOn?DEBUG_INSET:0;
+  const w=size.x*(1-2*inset)/scale,h=size.y*(1-2*inset)/scale;
+  snapshotClip(snap,snapshotBounds(snap,(center.x-w/2-snap.x)*snap.sx,(center.y-h/2-snap.y)*snap.sy,w*snap.sx,h*snap.sy));
+  if(!snap.remaining.length)this.dropZoomSnapshot();
+ },
  resolveZoomSnapshot(item){
   const snap=this.zoomSnapshot;if(!snap||item.c.z!==snap.target||item.c.z!==this._tileZoom||!this.isVisible(item.c))return;
-  eraseSnapshotTile(snap,item.c);
+  eraseSnapshotTile(snap,item.c);if(!snap.remaining.length)this.dropZoomSnapshot();
  },
  releaseCell(item){cancel(item);item.wrapper?.remove();item.wrapper=null;item.canvas.width=0;item.canvas.height=0;},
  onRemove(m){this.disposing=true;this.dropZoomSnapshot();clearTimeout(this.retentionTimer);this.retentionTimer=null;this.retentionDeadline=Infinity;for(const job of this.indexJobs.values())job.controller.abort();this.indexJobs.clear();try{L.GridLayer.prototype.onRemove.call(this,m);}finally{for(const item of this.cells.values())this.releaseCell(item);this.cells.clear();this.lodWanted.clear();}},
@@ -400,8 +443,9 @@ const Terrain=L.GridLayer.extend({
   for(const [k,item] of this.cells){
    if(this.isWanted(item.c)){
     const visible=this.isVisible(item.c);showWanted(item);item.wasVisible=visible;
+    if(!item.attached)this.positionCell(item);
     if(item.empty||item.version!==null&&!item.nativeOnly&&!item.provisional){item.canvas.style.backgroundColor=visible?'#303030':'';if(visible)this.resolveZoomSnapshot(item);}
-    if(!item.attached)this.positionCell(item);markDebugCell(this,item);continue;
+    markDebugCell(this,item);continue;
    }
    if(this.retainCell(item)){hideRetained(item);retained.push([k,item]);continue;}
    if(!item.attached){this.releaseCell(item);this.cells.delete(k);}else if(item.canvas.width||item.pending!==null)discardAttached(item);
@@ -412,7 +456,7 @@ const Terrain=L.GridLayer.extend({
    if(i<RETAIN_MAX){this.scheduleRetention(item.retiredAt+RETAIN_MS);markDebugCell(this,item);continue;}
    if(!item.attached){this.releaseCell(item);this.cells.delete(k);}else{discardAttached(item);markDebugCell(this,item);}
   }
-  this.positionZoomSnapshot();pump();scheduleDebugPaint(this);
+  this.positionZoomSnapshot();this.clipZoomSnapshot();pump();scheduleDebugPaint(this);
  },
  async refresh(dimension){
   const z=this._tileZoom;if(!Number.isInteger(z)||this.disposing)return;this.syncRing();
@@ -457,9 +501,9 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0063')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0064')throw Error('Server/UI version mismatch');applyInterface(latest.interface);document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&latest.cache_ready&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));},50);});
 map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0063=true;
+window.__minedmapReady0064=true;
