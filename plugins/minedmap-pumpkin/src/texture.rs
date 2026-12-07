@@ -21,7 +21,7 @@ impl PreparedTile {
 pub struct Atlas { tiles:HashMap<String,PreparedTile>, source:&'static str }
 impl Atlas {
     pub fn load(path:&Path)->Result<Self,String>{
-        let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"auto".into());
+        let mode=std::env::var("MINEDMAP_TEXTURE_MODE").unwrap_or_else(|_|"embedded".into());
         let (bytes,source)=match mode.as_str(){
             "classic"=>(b"{}".to_vec(),"classic"),
             "embedded"=>(EMBEDDED.to_vec(),"embedded"),
