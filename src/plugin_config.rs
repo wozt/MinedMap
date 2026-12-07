@@ -1,6 +1,6 @@
-//! Portable HTTP listener configuration for the future Pumpkin plugin.
+//! Portable HTTP listener configuration for the Pumpkin plugin.
 //!
-//! No socket is opened here. The Pumpkin integration will use this validated
+//! No socket is opened here. The Pumpkin integration uses this validated
 //! configuration when creating its HTTP listener.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -56,7 +56,7 @@ impl PluginWebConfig {
         Self::from_values(bind.as_deref(), port.as_deref())
     }
 
-    /// Socket address to pass to the future HTTP listener.
+    /// Socket address to pass to the HTTP listener.
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
     }

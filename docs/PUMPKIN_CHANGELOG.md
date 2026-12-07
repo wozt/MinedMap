@@ -1,0 +1,11 @@
+# Pumpkin fork milestones
+
+- 0068: documentation consolidation, historical archive and Rust formatting; no runtime protocol change.
+- 0067: complete default INI and optional spawn override per dimension.
+- 0066: independent initial X/Z/zoom per dimension.
+- 0065: World Border clipping and display.
+- 0064: coverage-based zoom transitions.
+- 0062: bounded native retention; 0061: continuous visible-first loading.
+- 0053: Nether ceiling and navigation; 0051: configurable WebP quality.
+
+See [historical notes](archive/) and Git history for earlier changes. The upstream native changelog is separate.

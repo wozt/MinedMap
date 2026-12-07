@@ -1,2 +1,3 @@
-# Native saved-world backend (0018)
-Requires Pumpkin fork at af153da531aab0af5c419bf03e75fd1844f9da06 or compatible host. Not compatible with unpatched hosts. Grant the plugin world.saved.read explicitly in pumpkin.toml, retaining existing network and data permissions. Existing MMR files and version-1 render-job.json checkpoints are retained. The renderer reopens the current region on resume, as before. No region mount or PCHK registry is read by this plugin. The native CLI remains unchanged. Do not remove any mounted directory recursively; unmount separately after validation. The elapsed time budget remains soft; host calls can exceed it. Test on a separate server before production.
+# Saved-world backend
+
+The plugin requires the pinned Pumpkin saved-world SDK and a compatible tested host. See [installation](../../docs/INSTALLATION.md), [architecture](../../docs/ARCHITECTURE.md) and [rendering](../../docs/RENDERING.md). Historical cache formats are not current instructions.

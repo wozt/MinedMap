@@ -1,5 +1,13 @@
 # MinedMap
 
+## Pumpkin WASM plugin (wozt fork)
+
+This branch adds an embedded live and offline map for [Pumpkin](https://github.com/wozt/Pumpkin-chunk-api): three dimensions, saved-world rendering, persistent cache and checkpoints, Z0–Z9 browser navigation, configurable WebP quality, World Border and per-dimension initial views. The original native MinedMap renderer and viewer are retained below.
+
+[Plugin releases](https://github.com/wozt/MinedMap/releases) · [Installation](docs/INSTALLATION.md) · [Configuration](docs/CONFIGURATION.md) · [Commands](docs/COMMANDS.md) · [Architecture](docs/ARCHITECTURE.md) · [Rendering](docs/RENDERING.md) · [Web interface](docs/WEB_INTERFACE.md) · [Development](docs/DEVELOPMENT.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+## Original native MinedMap
+
 * Render beautiful maps of your [Minecraft](https://minecraft.net/) worlds!
 * Put them on a webserver and view them in your browser!
 * Compatible with unmodified Minecraft Java Edition 1.8 up to 26.3 (no mod installation required!)
