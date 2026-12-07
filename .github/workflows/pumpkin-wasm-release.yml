@@ -47,12 +47,8 @@ jobs:
         run: node tools/test_minedmap_ring_0058.js
       - name: Bounded HTTP and visible-first single-ring queue
         run: node tools/test_minedmap_http_0059.js
-      - name: Global parallel wave regression
-        run: node tools/test_minedmap_waves_0060.js
-      - name: Global parallel wave regression
-        run: node tools/test_minedmap_waves_0060.js
-      - name: Global parallel wave regression
-        run: node tools/test_minedmap_waves_0060.js
+      - name: Continuous priority and retention regression
+        run: node tools/test_minedmap_continuous_0061.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

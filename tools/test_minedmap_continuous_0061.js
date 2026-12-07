@@ -1,0 +1,31 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const s=fs.readFileSync(path.join(__dirname,'../plugins/minedmap-pumpkin/src/preview.js'),'utf8');
+function section(a,b){const i=s.indexOf(a),j=s.indexOf(b,i);assert.ok(i>=0&&j>i,a);return s.slice(i,j);}
+const walk=new Function(section('async function walkFallback(','function requestCell(')+';return walkFallback')();
+const {queueIO,state}=new Function('const IO_LIMIT=2,PREFETCH_CONCURRENCY=2;'+section('const jobs=[];','function fetchTile(')+';return {queueIO,state:()=>({active,activePeripheral})}')();
+const retain=new Function('const NATIVE_MIN=-5;'+section('let IO_LIMIT=','// 0058: visible first')+section('const RETAIN_MS=','const dimensionCounts=')+';return retainPixels')();
+const turn=()=>new Promise(r=>setImmediate(r));
+(async()=>{
+ const events=[],release=[];const c=new AbortController();
+ const make=(id)=>walk([3,id,0,1],{valid:()=>true,hasHole:()=>true,draw:n=>queueIO(()=>{events.push(`start:${n[0]}:${id}`);if(n[0]===3)return new Promise(r=>release[id]=r);return Promise.resolve();},c.signal,()=>3-n[0]),children:async n=>[[n[0]-1,id,0,1]]});
+ const a=make(0),b=make(1);await turn();assert.deepEqual(events,['start:3:0','start:3:1']);release[0]();await turn();assert.ok(events.includes('start:1:0'));assert.ok(!events.includes('start:2:1'));release[1]();assert.ok((await a).complete&&(await b).complete);
+ let opaque=false;const full=await walk([5,0,0,1],{valid:()=>true,hasHole:()=>!opaque,draw:async()=>{opaque=true;},children:async()=>{throw Error('opaque descended');}});assert.ok(full.complete&&full.rootOpaque);
+ const missing=await walk([2,0,0,1],{valid:()=>true,hasHole:()=>true,draw:async()=>{throw Error('404');},children:async()=>[[1,0,0,null]]});assert.equal(missing.complete,false);
+ const view={min:{x:0,y:0},max:{x:3,y:3}},item={c:{x:-2,y:0,z:1},canvas:{width:512},fallback:true,version:null,retiredAt:100};
+ assert.ok(retain(item,view,1,10000));item.c.x=-4;assert.ok(retain(item,view,1,1000));assert.ok(!retain(item,view,1,4000));item.c.x=-5;assert.ok(!retain(item,view,1,101));item.c.x=-1;item.fallback=false;assert.ok(!retain(item,view,1,101));
+ await turn();assert.equal(state().active,0);
+ const order=[],block=[];const q=(id,rank,signal=c.signal)=>queueIO(()=>{order.push(id);return new Promise(r=>block.push(r));},signal,()=>rank);
+ const ring=q('ring',10),deep=q('deep',3),root=q('root',0),cancelled=new AbortController();const gone=q('obsolete',0,cancelled.signal);cancelled.abort();await assert.rejects(gone,/obsolete/);await turn();assert.deepEqual(order,['root','deep']);block[1]();await turn();assert.deepEqual(order,['root','deep','ring']);block[0]();block[2]();await Promise.all([ring,deep,root]);await turn();
+ assert.equal(state().active,0);assert.ok(!/waveRunning|wavePending/.test(s));assert.ok(s.includes('keepBuffer:2')&&s.includes('this.retainCell(item)')&&s.includes('this.indexJobs'));
+ const pending=[],dispatched=[];
+ const fakeHttp=(url,kind,signal)=>new Promise((resolve,reject)=>{pending.push({url,signal,resolve});signal.addEventListener('abort',()=>reject(Error('obsolete')),{once:true});});
+ const indexLayer=new Function('httpRead','requestCell',`const dim='overworld',light={checked:false};let terrain;const reportError=()=>{},scheduleDebugPaint=()=>{},projectRange=r=>r;
+ const layer={_tileZoom:1,disposing:false,indexJobs:new Map(),cells:new Map(),syncRing(){},isWanted:()=>true,isVisible:c=>c.z===1,key:c=>c.z+'/'+c.x+'/'+c.y,rank:c=>c.z===1?0:1,viewport:()=>({min:{x:0,y:0},max:{x:3,y:3}}),${section(' async refresh(dimension){','\n});\nfunction newLayer()')}};terrain=layer;return layer;`)(fakeHttp,(layer,item)=>dispatched.push(layer.key(item.c)));
+ const cell=(x,y,z)=>({c:{x,y,z},pending:null,version:null,fallback:false});
+ const native=cell(0,0,1),coarse=cell(-1,0,-1);indexLayer.cells.set(indexLayer.key(native.c),native);indexLayer.cells.set(indexLayer.key(coarse.c),coarse);
+ await indexLayer.refresh('overworld');assert.equal(pending.length,2);assert.ok(pending[0].url.includes('/3/'));assert.ok(pending[1].url.includes('/5/'));
+ await indexLayer.refresh('overworld');assert.equal(pending.length,2);
+ const next=cell(1,0,1);indexLayer.cells.delete(indexLayer.key(native.c));indexLayer.cells.set(indexLayer.key(next.c),next);await indexLayer.refresh('overworld');assert.equal(pending.length,3);assert.ok(pending[0].signal.aborted);assert.ok(!pending[1].signal.aborted);
+ pending[2].resolve({coverage:[[1,0,'token',1]]});await turn();assert.deepEqual(dispatched,['1/1/0']);pending[1].resolve({coverage:[[-1,0,'token',1]]});await turn();assert.deepEqual(dispatched,['1/1/0','-1/-1/0']);
+ console.log('0061: independent roots, progressive fallback, bounded retention and I/O passed');
+})().catch(e=>{console.error(e);process.exitCode=1;});

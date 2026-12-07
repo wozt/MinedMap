@@ -35,13 +35,14 @@ main.prediction-debug #map{inset:auto;left:-50%;top:-50%;width:200%;height:200%;
 .prediction-debug .lod-tile[data-load="waiting"]{outline-style:dotted}
 .prediction-debug .lod-tile[data-prefetch="unused"]{outline:none}
 .prediction-debug .lod-tile canvas{outline:none}
+.prediction-debug canvas[data-prefetch="retained"],.prediction-debug .lod-tile[data-prefetch="retained"]{outline-color:#d5a047}
 #prediction-overview{position:absolute;right:35px;bottom:15px;z-index:1011;width:min(34vw,420px);height:auto;max-height:30vh;pointer-events:none;border:1px solid #bbb;background:#252525;image-rendering:pixelated}
 </style></head><body><main><div id="map"></div><div id="prediction-frame" hidden></div><pre id="prediction-hud" hidden></pre><canvas id="prediction-overview" width="420" height="300" hidden aria-label="Actual prefetched tile overview"></canvas><div id="no-dimensions" hidden>No map dimension enabled</div><div id="drawer"><button id="drawer-tab" aria-label="Toggle menu" aria-expanded="false">‹</button><aside><h1>MinedMap Pumpkin</h1><div id="world">Connecting…</div><h2>Dimensions</h2><button data-dim="overworld" class="active">Overworld <span id="overworld-count">0</span></button><button data-dim="the_nether">Nether <span id="the_nether-count">0</span></button><button data-dim="the_end">End <span id="the_end-count">0</span></button><h2>Map</h2><button id="center">Center on active area</button><label><input id="light" type="checkbox"> Lightmap</label><h2>Players</h2><div id="players">No players online</div><label><input id="pin-drawer" type="checkbox"> Keep panel open</label><label id="prediction-debug-option" hidden><input id="prediction-debug" type="checkbox"> Ring debug</label><label><input id="show-stats" type="checkbox" checked> Show statistics</label><section id="stats-section"><h2>Rendering</h2><div id="status">Connecting…</div><p style="font-size:11px;color:#888">Live terrain and native Pumpkin saved world API. Blank areas are not yet mapped.</p></section></aside></div><div id="map-overlay"><span id="coords">X: — Z: —</span><span id="biome">Biome: —</span></div><span id="footer-dim" hidden>Overworld</span></main><script>
-/* 0060: report script delivery failures and retry failed assets, never execute a successful script twice. */
+/* 0061: report script delivery failures and retry failed assets, never execute a successful script twice. */
 (function(){
  const status=document.getElementById('status');
  const show=message=>{status.textContent=message;console.warn('[MinedMap]',message);};
- window.addEventListener('error',e=>{if(e.message&&!window.__minedmapReady0060)show('Map startup error: '+e.message);});
+ window.addEventListener('error',e=>{if(e.message&&!window.__minedmapReady0061)show('Map startup error: '+e.message);});
  function load(src,ready,done,attempt=1){
   const script=document.createElement('script');script.async=false;
   script.src=src+(attempt>1?'?retry='+attempt+'-'+Date.now():'');
@@ -49,6 +50,6 @@ main.prediction-debug #map{inset:auto;left:-50%;top:-50%;width:200%;height:200%;
   script.onerror=()=>{script.remove();show('Failed to load '+src+' ('+attempt+'/3)');if(attempt<3)setTimeout(()=>load(src,ready,done,attempt+1),1000*attempt);};
   document.head.append(script);
  }
- load('/leaflet.js',()=>!!window.L,()=>load('/preview-0060.js',()=>window.__minedmapReady0060===true,()=>{}));
+ load('/leaflet.js',()=>!!window.L,()=>load('/preview-0061.js',()=>window.__minedmapReady0061===true,()=>{}));
 })();
 </script></body></html>
