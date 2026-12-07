@@ -45,6 +45,8 @@ jobs:
         run: node tools/test_minedmap_navigation_0053.js
       - name: Single coarse ring and recursive fallback
         run: node tools/test_minedmap_ring_0058.js
+      - name: Bounded HTTP and visible-first single-ring queue
+        run: node tools/test_minedmap_http_0059.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas
