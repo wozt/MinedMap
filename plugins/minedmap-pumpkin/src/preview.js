@@ -526,15 +526,6 @@ function updateWorldBorder(){
 }
 map.on('move zoom viewreset resize',positionWorldBorder);
 
-// 0066: browser initial view is independent of spawn and render priority.
-function configuredView(settings,dimension,spawns){
- const i=['overworld','the_nether','the_end'].indexOf(dimension);
- const fixed=settings?.map_centers?.[i],spawn=spawns?.[i],z=settings?.map_zooms?.[i];
- const validCenter=c=>Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&Math.abs(n)<=30000000);
- const c=settings?.map_spawn?.[i]===true&&validCenter(spawn)?spawn:fixed;
- const valid=Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&Math.abs(n)<=30000000);
- return {center:valid?[-c[1],c[0]]:[0,0],zoom:Number.isInteger(z)&&z>=0&&z<=9?4-z:0};
-}
 // 0069: explicit share links; ordinary reloads still use configured defaults.
 function parseSharedView(hash){
  const p=new URLSearchParams(hash.replace(/^#/,''));
@@ -560,6 +551,15 @@ function applySharedView(){
  if(!centerSharedView(v))navigationMessage('This dimension is disabled.');
 }
 function navigationMessage(message){document.getElementById('navigation-message').textContent=message;}
+// 0066: browser initial view is independent of spawn and render priority.
+function configuredView(settings,dimension,spawns){
+ const i=['overworld','the_nether','the_end'].indexOf(dimension);
+ const fixed=settings?.map_centers?.[i],spawn=spawns?.[i],z=settings?.map_zooms?.[i];
+ const validCenter=c=>Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&Math.abs(n)<=30000000);
+ const c=settings?.map_spawn?.[i]===true&&validCenter(spawn)?spawn:fixed;
+ const valid=Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&Math.abs(n)<=30000000);
+ return {center:valid?[-c[1],c[0]]:[0,0],zoom:Number.isInteger(z)&&z>=0&&z<=9?4-z:0};
+}
 function center(){if(!latest)return false;const v=configuredView(latest.interface,dim,latest.spawn_positions);map.setView(v.center,v.zoom,{animate:false});return true;}
 function select(next){if(dim===next||!enabledDimensions[dimensionIds.indexOf(next)])return;views.set(dim,[map.getCenter(),map.getZoom()]);for(const item of terrain.cells.values())cancel(item);dim=next;map.removeLayer(terrain);terrain=newLayer();updateWorldBorder();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],0);initial=!old&&!latest;lastHover='';hover=null;document.getElementById('biome').textContent='Biome: —';document.getElementById('footer-dim').textContent=dim;updatePlayers(latest?.players||[]);update();}
 document.querySelectorAll('[data-dim]').forEach(b=>b.onclick=()=>select(b.dataset.dim));document.getElementById('center').onclick=()=>center();
