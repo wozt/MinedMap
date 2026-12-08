@@ -6,7 +6,7 @@ const {cleanPreferences,readPreferences,preferenceCookie,startupView}=vm.runInNe
 const plain=v=>JSON.parse(JSON.stringify(v));
 const view={dimension:'the_nether',x:-123,z:456,zoom:3.5};
 const p=cleanPreferences({restore:true,light:true,pinned:true,stats:false,debug:true,view,op:true});
-assert.deepEqual(plain(p),{restore:true,light:true,pinned:true,stats:false,debug:true,view});
+assert.deepEqual(plain(p),{restore:true,light:true,pinned:true,stats:false,debug:true,chat:true,view});
 const cookie=preferenceCookie(p,true);assert.ok(cookie.includes('; Secure')&&cookie.includes('SameSite=Lax'));
 assert.deepEqual(plain(readPreferences('other=1; '+cookie.split(';')[0])),plain(p));
 assert.equal(readPreferences('minedmap_preferences_v1=%INVALID'),null);

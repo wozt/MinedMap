@@ -8,7 +8,7 @@ Short native retention keeps at most 16 formerly visible tiles within one tile o
 
 ## HTTP routes
 
-- `/`, `/preview-0070.js`, `/leaflet.js`, `/leaflet.css`, `/z1-worker.js`, `/z1-atlas.bin`
+- `/`, `/preview-0072.js`, `/leaflet.js`, `/leaflet.css`, `/z1-worker.js`, `/z1-atlas.bin`
 - `/status.json`
 - `/zoom-index/<dimension>/<level>/<x0>/<z0>/<x1>/<z1>.json`
 - `/zoom-fallback/<dimension>/<level>/<x>/<z>.json`
@@ -16,7 +16,7 @@ Short native retention keeps at most 16 formerly visible tiles within one tile o
 - `/zoom-tile/<dimension>/<level>/<x>/<z>/blocks.bin` (Z1), `map.webp`, `light.webp`
 - `/biome/<dimension>/<block-x>/<block-z>.json`
 
-Dimension IDs: `overworld`, `the_nether`, `the_end`. GET/HEAD only. This is an unauthenticated service; a public map also exposes status and player data. See [installation](INSTALLATION.md).
+Dimension IDs: `overworld`, `the_nether`, `the_end`. Map routes are GET/HEAD only. The map itself is unauthenticated; a public map also exposes status and player data. See [installation](INSTALLATION.md).
 
 ## Coordinate search and shared links (0069)
 
@@ -29,3 +29,7 @@ A first-party cookie stores the last active dimension, integer X/Z, displayed zo
 ## Player recognition (0071)
 
 `GET /identity.json` is a private-to-request, non-cacheable recognition hint, not authentication. See [player identity](PLAYER_IDENTITY.md) for deployment and trust boundaries.
+
+## Chat (0072)
+
+See [web chat](WEB_CHAT.md). Chat uses authenticated GET and one bounded POST route. Other routes remain read-only.

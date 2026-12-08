@@ -1,0 +1,9 @@
+# Web chat (0072)
+
+Configure trusted client IP forwarding as described in [PLAYER_IDENTITY.md](PLAYER_IDENTITY.md). Use HTTPS on the public proxy and keep the backend private. Forward Authorization and disable shared caching for /chat.json and /chat/send. Do not log Authorization or chat bodies. No CORS access is needed.
+
+Recognized players run `/mmchatlink` in Minecraft, then paste the private 64-character key into the map's chat box. The key is valid for 12 hours or until restart/replacement. A new key invalidates the previous key. The browser keeps it in sessionStorage (not the preferences cookie or URL). Every read/write requires the key and an unambiguous IP match to the same UUID. An unrecognized visitor sees no chat or chat option. A recognized but unpaired visitor sees only the pairing form. The Show chat prompt checkbox is saved with personal preferences.
+
+Chat history is limited to 100 messages and is not persistent. Only non-cancelled public Minecraft chat is mirrored. Pumpkin defines an empty recipient list as public broadcast; explicit restricted recipient lists are excluded. The host does not provide a post-delivery hook here; validate with any moderation plugins before public use. The web uses textContent, never HTML. Sending is restricted to ordinary text of up to 256 characters, one message per two seconds per session and a global interval of 250ms. Slash-prefixed messages and the reserved servermsg/srvmsg/sms aliases are rejected. No HTTP path calls the Minecraft command executor. OP announcements are a separate future feature.
+
+The chat API is private-to-request and not cacheable. `GET /chat.json` accepts an Authorization bearer key; without it no history or identity is returned (only a recognition hint). `POST /chat/send` accepts a bounded text/plain body and the same bearer key. No commands, HTML or caller-provided identity. Keep the IP registry private and retain existing world/cache data.

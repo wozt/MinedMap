@@ -61,6 +61,8 @@ jobs:
         run: node tools/test_minedmap_navigation_0069.js
       - name: Browser preferences regression (0070)
         run: node tools/test_minedmap_preferences_0070.js
+      - name: Web chat regression (0072)
+        run: node tools/test_minedmap_chat_0072.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

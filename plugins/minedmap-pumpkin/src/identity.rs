@@ -208,6 +208,20 @@ impl Identity {
             }
         }
     }
+    pub(crate) fn candidate(&self, peer:IpAddr, header:&[u8])->Option<(String,String)> {
+        if !self.online_mode || self.dirty{return None;}
+        let ip=self.mode.resolve(peer,header)?;
+        let mut matches=self.registry.as_ref()?.players.iter().filter(|(_,e)|e.ips.contains(&ip));
+        let (id,entry)=matches.next()?;
+        if matches.next().is_some(){return None;}Some((id.clone(),entry.name.clone()))
+    }
+    pub(crate) fn can_pair(&self,p:&Player)->bool{
+        if !self.online_mode||self.dirty||self.mode==WebMode::Off{return false;}
+        let Some(o)=observation(p)else{return false;};
+        let Some(r)=&self.registry else{return false;};
+        let mut matches=r.players.iter().filter(|(_,e)|e.ips.contains(&o.ip));
+        matches.next().is_some_and(|(id,_)|*id==o.id)&&matches.next().is_none()
+    }
     pub fn response(&self, peer: IpAddr, header: &[u8]) -> Value {
         let candidate = if self.online_mode && !self.dirty {
             self.mode.resolve(peer, header).and_then(|ip| self.registry.as_ref()?.candidate(ip))

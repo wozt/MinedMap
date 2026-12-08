@@ -12,8 +12,8 @@ const dimensionIds=['overworld','the_nether','the_end'];
 const PREF_COOKIE='minedmap_preferences_v1';
 function cleanPreferences(value){
  const v=value&&typeof value==='object'?value:{};
- const result={restore:false,light:false,pinned:false,stats:null,debug:false,view:null};
- for(const k of ['restore','light','pinned','debug'])if(typeof v[k]==='boolean')result[k]=v[k];
+ const result={restore:false,light:false,pinned:false,stats:null,debug:false,chat:true,view:null};
+ for(const k of ['restore','light','pinned','debug','chat'])if(typeof v[k]==='boolean')result[k]=v[k];
  if(typeof v.stats==='boolean')result.stats=v.stats;
  const p=v.view;
  if(p&&['overworld','the_nether','the_end'].includes(p.dimension)&&[p.x,p.z].every(n=>Number.isSafeInteger(n)&&Math.abs(n)<=30000000)&&Number.isFinite(p.zoom)&&p.zoom>=0&&p.zoom<=9&&Number.isInteger(p.zoom*2))result.view={dimension:p.dimension,x:p.x,z:p.z,zoom:p.zoom};
@@ -128,11 +128,11 @@ function applyInterface(v){if(!v)return;
 
 // 0060: bound both header and body reads. Abort obsolete requests, too.
 const HTTP_TIMEOUT=8000;
-async function httpRead(path,kind,signal,ms=HTTP_TIMEOUT){
+async function httpRead(path,kind,signal,ms=HTTP_TIMEOUT,options={}){
  const controller=new AbortController(),abort=()=>controller.abort();let timedOut=false;
  signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
  const timer=setTimeout(()=>{timedOut=true;abort();},ms);
- try{const r=await fetch(path,{signal:controller.signal,cache:'no-store'});if(!r.ok)throw Error(String(r.status));return await r[kind]();}
+ try{const r=await fetch(path,{...options,signal:controller.signal,cache:'no-store'});if(!r.ok)throw Error(String(r.status));return await r[kind]();}
  catch(e){if(timedOut)throw Error(`HTTP timeout: ${path}`);throw e;}
  finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
 }
@@ -633,9 +633,51 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0070')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;applySharedView();updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0072')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;applySharedView();updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));},50);});
 map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{prefs.light=light.checked;savePreferences();terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0070=true;
+
+// 0072: authenticated text chat; keep credentials out of the preference cookie and URLs.
+const chatOption=document.getElementById('chat-option'),chatCheck=document.getElementById('show-chat-prompt');
+const chatPanel=document.getElementById('web-chat'),chatLog=document.getElementById('chat-log');
+const chatLink=document.getElementById('chat-link-form'),chatKey=document.getElementById('chat-key');
+const chatForm=document.getElementById('chat-send-form'),chatInput=document.getElementById('chat-message');
+const chatStatus=document.getElementById('chat-status');
+let chatToken='',chatRecognized=false,chatAuthenticated=false,chatBusy=false,chatSending=false,chatSignature='';
+try{chatToken=sessionStorage.getItem('minedmap.chat.token')||'';}catch(e){}
+if(!/^[a-f0-9]{64}$/.test(chatToken))chatToken='';
+chatCheck.checked=prefs.chat;
+function chatVisibility(){chatOption.hidden=!chatRecognized;chatPanel.hidden=!chatRecognized||!prefs.chat;chatLink.hidden=chatAuthenticated;chatForm.hidden=!chatAuthenticated;}
+function setChatToken(v){chatToken=v;try{if(v)sessionStorage.setItem('minedmap.chat.token',v);else sessionStorage.removeItem('minedmap.chat.token');}catch(e){}}
+function chatHeaders(){return chatToken?{Authorization:'Bearer '+chatToken}:{};}
+function paintChat(messages){
+ const sig=JSON.stringify(messages);if(sig===chatSignature)return;chatSignature=sig;
+ const atBottom=chatLog.scrollHeight-chatLog.scrollTop-chatLog.clientHeight<30;
+ chatLog.replaceChildren();for(const m of messages.slice(-100)){
+  const line=document.createElement('div');line.textContent=`[${m.source==='web'?'Web':'Minecraft'}] ${m.name}: ${m.text}`;chatLog.append(line);
+ }
+ if(atBottom)chatLog.scrollTop=chatLog.scrollHeight;
+}
+async function pollChat(){
+ if(chatBusy)return;chatBusy=true;const token=chatToken;
+ try{
+  const v=await httpRead('/chat.json','json',undefined,HTTP_TIMEOUT,{headers:chatHeaders()});
+  if(token!==chatToken)return;
+  chatRecognized=v.recognized===true;chatAuthenticated=chatRecognized&&v.authenticated===true;
+  if(!chatAuthenticated){paintChat([]);if(token&&chatRecognized){setChatToken('');chatStatus.textContent='Key invalid or expired. Use /mmchatlink in game.';}}
+  else{paintChat(Array.isArray(v.messages)?v.messages:[]);chatStatus.textContent='Connected as '+v.name;}
+ }catch(e){chatRecognized=false;chatAuthenticated=false;paintChat([]);}
+ finally{chatBusy=false;chatVisibility();}
+}
+chatCheck.onchange=()=>{prefs.chat=chatCheck.checked;savePreferences();chatVisibility();};
+chatLink.addEventListener('submit',e=>{e.preventDefault();const key=chatKey.value.trim();chatKey.value='';if(!/^[a-f0-9]{64}$/.test(key)){chatStatus.textContent='Invalid key.';return;}setChatToken(key);pollChat();});
+chatForm.addEventListener('submit',async e=>{
+ e.preventDefault();if(!chatAuthenticated||chatSending)return;
+ const message=chatInput.value.trim();if(!message||message.startsWith('/')){chatStatus.textContent='Only text messages are accepted.';return;}
+ chatSending=true;try{await httpRead('/chat/send','json',undefined,HTTP_TIMEOUT,{method:'POST',headers:{...chatHeaders(),'Content-Type':'text/plain'},body:message});chatInput.value='';pollChat();}catch(e){chatStatus.textContent='Message not sent: '+e.message;}finally{chatSending=false;}
+});
+chatVisibility();pollChat();setInterval(pollChat,2000);
+
+window.__minedmapReady0072=true;

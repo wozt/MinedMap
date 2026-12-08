@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import urllib.error
 
 server, plugin = [pathlib.Path(p).resolve(strict=True) for p in sys.argv[1:]]
 with tempfile.TemporaryDirectory(prefix="minedmap-ci-") as temp:
@@ -54,13 +55,22 @@ MINEDMAP_BIND = "127.0.0.1"
                     with urllib.request.urlopen("http://127.0.0.1:18100/identity.json", timeout=3) as response:
                         assert json.load(response) == {"recognized": False, "authenticated": False}
                         assert response.headers.get("Cache-Control") == "no-store"
+                    with urllib.request.urlopen("http://127.0.0.1:18100/chat.json", timeout=3) as response:
+                        assert json.load(response) == {"recognized": False, "authenticated": False, "name": None, "messages": []}
+                        assert response.headers.get("Cache-Control") == "no-store"
+                    req = urllib.request.Request("http://127.0.0.1:18100/chat/send", data=b"hello", headers={"Content-Type":"text/plain"}, method="POST")
+                    try:
+                        urllib.request.urlopen(req, timeout=3)
+                        raise AssertionError("Unauthenticated chat accepted")
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 403, e.code
                     assert "offline_sources" in status, status
                     assert status["texture_source"] == "embedded", status
                     assert status["texture_count"] >= 1000, status
                     assert status["texture_pixels_per_block"] == 8, status
                     assert status["texture_patch"] == "0041", status
                     assert status["image_patch"] == "0051", status
-                    assert status["navigation_patch"] == "0070", status
+                    assert status["navigation_patch"] == "0072", status
                     assert status["interface"]["show_prediction_debug"] is False, status
                     assert status["nether_ceiling"] == 75, status
                     # HTTP can become ready before the first capture callback.
