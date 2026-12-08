@@ -59,6 +59,8 @@ jobs:
         run: node tools/test_minedmap_center_0066.js
       - name: Coordinate search and share link regression (0069)
         run: node tools/test_minedmap_navigation_0069.js
+      - name: Browser preferences regression (0070)
+        run: node tools/test_minedmap_preferences_0070.js
       - name: Virtual zoom regression
         run: node tools/test_minedmap_virtual_zoom.js
       - name: Validate repository texture atlas

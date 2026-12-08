@@ -8,14 +8,46 @@ const status=document.getElementById('status'),light=document.getElementById('li
 
 // 0054: only presentation preferences; no request changes terrain storage.
 const dimensionIds=['overworld','the_nether','the_end'];
-let enabledDimensions=[true,true,true],statsOverride=null,statsDefault=null;
+// 0070: preferences only; never use this cookie for identity or permissions.
+const PREF_COOKIE='minedmap_preferences_v1';
+function cleanPreferences(value){
+ const v=value&&typeof value==='object'?value:{};
+ const result={restore:false,light:false,pinned:false,stats:null,debug:false,view:null};
+ for(const k of ['restore','light','pinned','debug'])if(typeof v[k]==='boolean')result[k]=v[k];
+ if(typeof v.stats==='boolean')result.stats=v.stats;
+ const p=v.view;
+ if(p&&['overworld','the_nether','the_end'].includes(p.dimension)&&[p.x,p.z].every(n=>Number.isSafeInteger(n)&&Math.abs(n)<=30000000)&&Number.isFinite(p.zoom)&&p.zoom>=0&&p.zoom<=9&&Number.isInteger(p.zoom*2))result.view={dimension:p.dimension,x:p.x,z:p.z,zoom:p.zoom};
+ return result;
+}
+function readPreferences(cookie){
+ try{const item=cookie.split(';').map(s=>s.trim()).find(s=>s.startsWith(PREF_COOKIE+'='));return item?cleanPreferences(JSON.parse(decodeURIComponent(item.slice(PREF_COOKIE.length+1)))):null;}catch(e){return null;}
+}
+function preferenceCookie(p,secure){return PREF_COOKIE+'='+encodeURIComponent(JSON.stringify(cleanPreferences(p)))+'; Path=/; Max-Age=31536000; SameSite=Lax'+(secure?'; Secure':'');}
+function startupView(shared,prefs,enabled){
+ const allowed=v=>v&&enabled[['overworld','the_nether','the_end'].indexOf(v.dimension)]===true;
+ return allowed(shared)?shared: prefs.restore&&allowed(prefs.view)?prefs.view:null;
+}
+// End pure preference helpers.
+let prefs=readPreferences(document.cookie);
+if(!prefs){prefs=cleanPreferences(null);try{prefs.pinned=localStorage.getItem('minedmap.pin-drawer')==='1';}catch(e){}}
+let preferencesReady=false,preferenceTimer=null;
+function savePreferences(){try{document.cookie=preferenceCookie(prefs,location.protocol==='https:');}catch(e){}}
+function saveMapView(){
+ if(!preferencesReady||!latest?.cache_ready||!enabledDimensions[dimensionIds.indexOf(dim)])return;
+ const c=map.getCenter(),v={dimension:dim,x:Math.round(c.lng),z:Math.round(-c.lat),zoom:4-map.getZoom()};
+ const checked=cleanPreferences({view:v}).view;if(!checked)return;
+ prefs.view=checked;savePreferences();
+}
+function scheduleViewSave(){if(!preferencesReady)return;clearTimeout(preferenceTimer);preferenceTimer=setTimeout(saveMapView,200);}
+let enabledDimensions=[true,true,true],statsOverride=prefs.stats,statsDefault=null;
+light.checked=prefs.light;
 const drawer=document.getElementById('drawer'),drawerTab=document.getElementById('drawer-tab'),statsCheck=document.getElementById('show-stats');
 function showStats(value){statsCheck.checked=value;document.getElementById('stats-section').hidden=!value;for(const b of document.querySelectorAll('[data-dim] span'))b.hidden=!value;}
-statsCheck.onchange=()=>{statsOverride=statsCheck.checked;showStats(statsOverride);};
+statsCheck.onchange=()=>{statsOverride=statsCheck.checked;prefs.stats=statsOverride;savePreferences();showStats(statsOverride);};
 const pinCheck=document.getElementById('pin-drawer');
-try{pinCheck.checked=localStorage.getItem('minedmap.pin-drawer')==='1';}catch(e){}
+pinCheck.checked=prefs.pinned;
 function syncDrawer(){drawer.classList.toggle('pinned',pinCheck.checked);drawerTab.setAttribute('aria-expanded',String(pinCheck.checked||drawer.classList.contains('open')||drawer.matches(':hover')));}
-pinCheck.onchange=()=>{try{localStorage.setItem('minedmap.pin-drawer',pinCheck.checked?'1':'0');}catch(e){}syncDrawer();};
+pinCheck.onchange=()=>{prefs.pinned=pinCheck.checked;savePreferences();syncDrawer();};
 drawerTab.onclick=()=>{if(!pinCheck.checked)drawer.classList.toggle('open');syncDrawer();};
 drawer.onmouseenter=syncDrawer;
 drawer.onmouseleave=()=>{drawer.classList.remove('open');if(drawer.contains(document.activeElement))document.activeElement.blur();syncDrawer();};
@@ -38,7 +70,7 @@ function setRingDebug(value){
  map.invalidateSize({pan:false,animate:false});map.setView(center,zoom,{animate:false});
  terrain.dropZoomSnapshot();terrain.syncRing();update();
 }
-debugCheck.onchange=()=>setRingDebug(debugCheck.checked);
+debugCheck.onchange=()=>{prefs.debug=debugCheck.checked;savePreferences();setRingDebug(debugCheck.checked);};
 function debugStart(e){if(!debugOn)return;const p=debugPointer(e);if(!p)return;if(e.type==='mousedown'&&e.button!==0)return;
  if(!insideFrame(p.clientX,p.clientY,debugFrame.getBoundingClientRect())){debugPress=false;e.preventDefault();e.stopImmediatePropagation();return;}debugPress=true;
 }
@@ -82,13 +114,13 @@ function paintRingDebug(layer){if(!debugOn)return;
 
 function applyInterface(v){if(!v)return;
  const limit=Number(v.parallel_loads);if(Number.isInteger(limit)&&limit>=1&&limit<=128){IO_LIMIT=limit;PREFETCH_CONCURRENCY=limit;pump();}
- debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setRingDebug(false);
+ const wasDebugAllowed=debugAllowed;debugAllowed=v.show_prediction_debug===true;debugOption.hidden=!debugAllowed;if(!debugAllowed&&debugOn)setRingDebug(false);if(debugAllowed&&!wasDebugAllowed&&prefs.debug)setRingDebug(true);
  enabledDimensions=v.show_dimensions.map(Boolean);const any=enabledDimensions.some(Boolean);
  for(const b of document.querySelectorAll('[data-dim]'))b.hidden=!enabledDimensions[dimensionIds.indexOf(b.dataset.dim)];
  document.getElementById('no-dimensions').hidden=any;
  if(any&&!enabledDimensions[dimensionIds.indexOf(dim)])select(dimensionIds[enabledDimensions.indexOf(true)]);
  if(!any){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())cancel(item);}
- if(statsDefault!==v.show_stats){statsDefault=v.show_stats;statsOverride=null;}showStats(statsOverride??statsDefault);
+ statsDefault=v.show_stats;showStats(statsOverride??statsDefault);
  document.getElementById('coords').hidden=!v.show_coordinates;document.getElementById('biome').hidden=!v.show_biome;
  drawer.style.setProperty('--panel-opacity',String(v.panel_opacity/100));
  const overlay=document.getElementById('map-overlay');overlay.style.color=v.text_color;overlay.style.fontSize=v.text_size+'px';
@@ -546,7 +578,15 @@ function centerSharedView(v){
 }
 let pendingSharedView=parseSharedView(location.hash);
 function applySharedView(){
- if(!pendingSharedView||!latest)return;
+ if(!latest||!latest.cache_ready)return;
+ if(!preferencesReady){
+  const shared=pendingSharedView;pendingSharedView=null;
+  const v=startupView(shared,prefs,enabledDimensions);
+  if(v)centerSharedView(v);
+  if(shared&&!enabledDimensions[dimensionIds.indexOf(shared.dimension)])navigationMessage('This dimension is disabled.');
+  preferencesReady=true;saveMapView();return;
+ }
+ if(!pendingSharedView)return;
  const v=pendingSharedView;pendingSharedView=null;
  if(!centerSharedView(v))navigationMessage('This dimension is disabled.');
 }
@@ -580,6 +620,10 @@ document.getElementById('copy-view-link').onclick=async()=>{
  catch(e){field.focus();field.select();navigationMessage('Copy the selected link manually.');}
 };
 window.addEventListener('hashchange',()=>{pendingSharedView=parseSharedView(location.hash);applySharedView();});
+const restoreCheck=document.getElementById('restore-last-view');restoreCheck.checked=prefs.restore;
+restoreCheck.onchange=()=>{prefs.restore=restoreCheck.checked;savePreferences();if(preferencesReady)saveMapView();};
+map.on('moveend zoomend',scheduleViewSave);
+window.addEventListener('pagehide',saveMapView);
 function face(skin){const c=document.createElement('canvas');c.width=c.height=8;c.className='player-head';const ctx=c.getContext('2d');ctx.fillStyle='#be906b';ctx.fillRect(0,0,8,8);ctx.fillStyle='#523923';ctx.fillRect(0,0,8,2);ctx.fillStyle='#fff';ctx.fillRect(1,4,2,1);ctx.fillRect(5,4,2,1);ctx.fillStyle='#38507b';ctx.fillRect(2,4,1,1);ctx.fillRect(5,4,1,1);ctx.fillStyle='#784b39';ctx.fillRect(3,6,2,1);if(typeof skin==='string'&&/^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]{32,64}$/i.test(skin)){const img=new Image();img.referrerPolicy='no-referrer';img.onload=()=>{if(img.naturalWidth<64||img.naturalHeight<32)return;const s=img.naturalWidth/64;ctx.clearRect(0,0,8,8);ctx.imageSmoothingEnabled=false;ctx.drawImage(img,8*s,8*s,8*s,8*s,0,0,8,8);ctx.drawImage(img,40*s,8*s,8*s,8*s,0,0,8,8);};img.src=skin;}return c;}
 function playerIcon(p){const box=document.createElement('div');box.className='player-marker';box.append(face(p.skin));const label=document.createElement('span');label.textContent=p.name;box.append(label);return L.divIcon({html:box,className:'player-icon',iconSize:[24,24],iconAnchor:[12,12]});}
 let playerListSignature='';
@@ -589,9 +633,9 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0069')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;applySharedView();updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0070')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;applySharedView();updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));},50);});
-map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0069=true;
+map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{prefs.light=light.checked;savePreferences();terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
+window.__minedmapReady0070=true;

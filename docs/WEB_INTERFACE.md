@@ -8,7 +8,7 @@ Short native retention keeps at most 16 formerly visible tiles within one tile o
 
 ## HTTP routes
 
-- `/`, `/preview-0067.js`, `/leaflet.js`, `/leaflet.css`, `/z1-worker.js`, `/z1-atlas.bin`
+- `/`, `/preview-0070.js`, `/leaflet.js`, `/leaflet.css`, `/z1-worker.js`, `/z1-atlas.bin`
 - `/status.json`
 - `/zoom-index/<dimension>/<level>/<x0>/<z0>/<x1>/<z1>.json`
 - `/zoom-fallback/<dimension>/<level>/<x>/<z>.json`
@@ -20,4 +20,8 @@ Dimension IDs: `overworld`, `the_nether`, `the_end`. GET/HEAD only. This is an u
 
 ## Coordinate search and shared links (0069)
 
-Enter integer Minecraft X/Z in the Map panel and submit to move within the active dimension at the current zoom. Copy map link includes dimension, rounded center coordinates and displayed Z0–Z9 zoom (including half steps) in the URL fragment. Opening that link overrides the configured initial view once, provided the dimension is enabled. Normal URLs without a fragment still use configured defaults. No automatic URL updates while moving; copy a new link to share the new view. Clipboard failure exposes a selectable URL. No terrain generation or cache changes.
+Enter integer Minecraft X/Z in the Map panel and submit to move within the active dimension at the current zoom. Copy map link includes dimension, rounded center coordinates and displayed Z0–Z9 zoom (including half steps) in the URL fragment. Opening that link overrides the configured initial view once, provided the dimension is enabled. Normal URLs without a fragment use configured defaults unless Restore last map view is enabled. No automatic URL updates while moving; copy a new link to share the new view. Clipboard failure exposes a selectable URL. No terrain generation or cache changes.
+
+## Browser preferences (0070)
+
+A first-party cookie stores the last active dimension, integer X/Z, displayed zoom (half steps), restore toggle, lightmap, drawer pin, statistics override and permitted ring debug preference for up to one year. Restore is off by default. Explicit valid share links take precedence over a saved view; disabled dimensions are never restored. The Center button continues to use server defaults. The cookie contains no identity or permission and is not an authentication mechanism. Browser profiles do not share preferences. Clearing site cookies resets them.
