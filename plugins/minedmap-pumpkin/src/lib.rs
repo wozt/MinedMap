@@ -59,7 +59,7 @@ fn route(capture: &Capture, path: &str) -> Response {
 			"text/html; charset=utf-8",
 			include_bytes!("preview.html").as_slice(),
 		),
-		"/preview-0067.js" => Response::new(
+		"/preview-0069.js" => Response::new(
 			"200 OK",
 			"text/javascript; charset=utf-8",
 			include_bytes!("preview.js").as_slice(),

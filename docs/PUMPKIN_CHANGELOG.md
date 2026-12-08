@@ -1,5 +1,6 @@
 # Pumpkin fork milestones
 
+- 0069: coordinate search and shareable map views.
 - 0068: documentation consolidation, historical archive and Rust formatting; no runtime protocol change.
 - 0067: complete default INI and optional spawn override per dimension.
 - 0066: independent initial X/Z/zoom per dimension.

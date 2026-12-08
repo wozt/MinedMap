@@ -535,9 +535,51 @@ function configuredView(settings,dimension,spawns){
  const valid=Array.isArray(c)&&c.length===2&&c.every(n=>Number.isInteger(n)&&Math.abs(n)<=30000000);
  return {center:valid?[-c[1],c[0]]:[0,0],zoom:Number.isInteger(z)&&z>=0&&z<=9?4-z:0};
 }
+// 0069: explicit share links; ordinary reloads still use configured defaults.
+function parseSharedView(hash){
+ const p=new URLSearchParams(hash.replace(/^#/,''));
+ if(!['dim','x','z','zoom'].every(k=>p.getAll(k).length===1))return null;
+ const dimension=p.get('dim'),x=parseCoordinate(p.get('x')),z=parseCoordinate(p.get('z')),raw=p.get('zoom');
+ if(!['overworld','the_nether','the_end'].includes(dimension)||x===null||z===null||!/^\d(?:\.5)?$/.test(raw))return null;
+ const zoom=Number(raw);if(zoom<0||zoom>9)return null;
+ return {dimension,x,z,zoom};
+}
+function parseCoordinate(raw){
+ if(typeof raw!=='string'||! /^[-+]?\d+$/.test(raw.trim()))return null;
+ const n=Number(raw);return Number.isSafeInteger(n)&&Math.abs(n)<=30000000?n:null;
+}
+function sharedHash(dimension,x,z,zoom){return '#'+new URLSearchParams({dim:dimension,x:String(x),z:String(z),zoom:String(zoom)}).toString();}
+function centerSharedView(v){
+ if(!v||!enabledDimensions[dimensionIds.indexOf(v.dimension)])return false;
+ initial=false;select(v.dimension);map.setView([-v.z,v.x],4-v.zoom,{animate:false});return true;
+}
+let pendingSharedView=parseSharedView(location.hash);
+function applySharedView(){
+ if(!pendingSharedView||!latest)return;
+ const v=pendingSharedView;pendingSharedView=null;
+ if(!centerSharedView(v))navigationMessage('This dimension is disabled.');
+}
+function navigationMessage(message){document.getElementById('navigation-message').textContent=message;}
 function center(){if(!latest)return false;const v=configuredView(latest.interface,dim,latest.spawn_positions);map.setView(v.center,v.zoom,{animate:false});return true;}
 function select(next){if(dim===next||!enabledDimensions[dimensionIds.indexOf(next)])return;views.set(dim,[map.getCenter(),map.getZoom()]);for(const item of terrain.cells.values())cancel(item);dim=next;map.removeLayer(terrain);terrain=newLayer();updateWorldBorder();document.querySelectorAll('[data-dim]').forEach(b=>b.classList.toggle('active',b.dataset.dim===dim));const old=views.get(dim);if(old)map.setView(...old);else if(!center())map.setView([0,0],0);initial=!old&&!latest;lastHover='';hover=null;document.getElementById('biome').textContent='Biome: —';document.getElementById('footer-dim').textContent=dim;updatePlayers(latest?.players||[]);update();}
 document.querySelectorAll('[data-dim]').forEach(b=>b.onclick=()=>select(b.dataset.dim));document.getElementById('center').onclick=()=>center();
+const coordinateForm=document.getElementById('coordinate-form');
+coordinateForm.addEventListener('submit',e=>{
+ e.preventDefault();if(!latest||!enabledDimensions[dimensionIds.indexOf(dim)])return;
+ const x=parseCoordinate(document.getElementById('go-x').value),z=parseCoordinate(document.getElementById('go-z').value);
+ if(x===null||z===null){navigationMessage('Enter integer X/Z between -30000000 and 30000000.');return;}
+ initial=false;map.setView([-z,x],map.getZoom(),{animate:false});navigationMessage(`Centered at X ${x}, Z ${z}.`);
+});
+document.getElementById('copy-view-link').onclick=async()=>{
+ if(!latest||!enabledDimensions[dimensionIds.indexOf(dim)])return;
+ const c=map.getCenter(),x=Math.round(c.lng),z=Math.round(-c.lat),zoom=4-map.getZoom();
+ if(parseCoordinate(String(x))===null||parseCoordinate(String(z))===null){navigationMessage('Map center is outside the supported coordinate range.');return;}
+ const url=new URL(location.href);url.hash=sharedHash(dim,x,z,zoom);
+ const field=document.getElementById('share-view-url');field.hidden=false;field.value=url.href;
+ try{await navigator.clipboard.writeText(url.href);navigationMessage('Link copied.');}
+ catch(e){field.focus();field.select();navigationMessage('Copy the selected link manually.');}
+};
+window.addEventListener('hashchange',()=>{pendingSharedView=parseSharedView(location.hash);applySharedView();});
 function face(skin){const c=document.createElement('canvas');c.width=c.height=8;c.className='player-head';const ctx=c.getContext('2d');ctx.fillStyle='#be906b';ctx.fillRect(0,0,8,8);ctx.fillStyle='#523923';ctx.fillRect(0,0,8,2);ctx.fillStyle='#fff';ctx.fillRect(1,4,2,1);ctx.fillRect(5,4,2,1);ctx.fillStyle='#38507b';ctx.fillRect(2,4,1,1);ctx.fillRect(5,4,1,1);ctx.fillStyle='#784b39';ctx.fillRect(3,6,2,1);if(typeof skin==='string'&&/^https:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]{32,64}$/i.test(skin)){const img=new Image();img.referrerPolicy='no-referrer';img.onload=()=>{if(img.naturalWidth<64||img.naturalHeight<32)return;const s=img.naturalWidth/64;ctx.clearRect(0,0,8,8);ctx.imageSmoothingEnabled=false;ctx.drawImage(img,8*s,8*s,8*s,8*s,0,0,8,8);ctx.drawImage(img,40*s,8*s,8*s,8*s,0,0,8,8);};img.src=skin;}return c;}
 function playerIcon(p){const box=document.createElement('div');box.className='player-marker';box.append(face(p.skin));const label=document.createElement('span');label.textContent=p.name;box.append(label);return L.divIcon({html:box,className:'player-icon',iconSize:[24,24],iconAnchor:[12,12]});}
 let playerListSignature='';
@@ -547,9 +589,9 @@ map.on('mouseout',()=>{hover=null;lastHover='';document.getElementById('biome').
 setInterval(async()=>{if(!hover||biomeBusy||latest?.interface?.show_biome===false||!enabledDimensions.some(Boolean))return;const h={...hover},key=`${h.dim}/${h.x}/${h.z}`;if(key===lastHover)return;biomeBusy=true;try{const b=await json(`/biome/${key}.json`);if(hover&&dim===h.dim&&hover.x===h.x&&hover.z===h.z){document.getElementById('biome').textContent='Biome: '+(b.biome||'not mapped');lastHover=b.biome?key:'';}}catch(e){}finally{biomeBusy=false;}},350);
 let lastStatusAt=-Infinity,followupTimer=null;
 function queueFollowup(){if(followupTimer!==null)return;followupTimer=setTimeout(()=>{followupTimer=null;update();},100);}
-async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0067')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
+async function update(){if(busy){needsUpdate=true;return;}busy=true;try{let next=latest;if(performance.now()-lastStatusAt>=1000){lastStatusAt=performance.now();next=await json('/status.json');}if(!next)return;if(latest?.atlas_id&&next.atlas_id&&latest.atlas_id!==next.atlas_id){location.reload();return;}latest=next;if(latest.ui_version!=='0069')throw Error('Server/UI version mismatch');applyInterface(latest.interface);updateWorldBorder();document.getElementById('world').textContent=latest.world||'Waiting for world';for(const d of latest.dimensions){document.getElementById(d.id+'-count').textContent=d.count;const prev=dimensionCounts.get(d.id);if(latest.cache_ready&&prev>0&&d.count===0){forgetDimension(d.id);if(d.id===dim){terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);}}if(latest.cache_ready)dimensionCounts.set(d.id,d.count);}if(initial&&center())initial=false;applySharedView();updatePlayers(latest.players||[]);const j=latest.offline||latest.last_offline;const levels=latest.zoom?.dimensions?.find(d=>d.id===dim)?.levels||[];status.textContent=`${latest.status} · Zoom ${4-map.getZoom()} (source ${4-terrain._tileZoom})`;if(j)status.textContent+=` · ${j.mode||'render'}: ${j.regions_done}/${j.regions_total} regions, ${j.rendered} rendered, ${j.skipped||0} skipped, ${j.errors} errors${j.result?' · '+j.result:''}`;status.textContent+=` · ${Number(latest.render_rate||0).toFixed(1)} chunks/s · ${latest.zoom?.queued||0} aggregates pending`;if(levels.length)status.textContent+=' · '+levels.map(l=>`Z${l.level}:${l.published}`).join(' / ');if(latest.cache_ready&&enabledDimensions.some(Boolean))await terrain.refresh(dim);}catch(e){status.textContent=`HTTP status unavailable: ${e}`;reportError('status/index',e);}finally{busy=false;if(needsUpdate){needsUpdate=false;queueFollowup();}}}
 // Coalesce drag events; Leaflet creates new tiles during the grab.
 map.on('dragend zoomstart',()=>{debugPress=false;});
 let dragRefresh=null;map.on('move',()=>{if(dragRefresh!==null)return;dragRefresh=setTimeout(()=>{dragRefresh=null;if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));},50);});
 map.on('moveend zoomend resize',()=>{if(dragRefresh!==null){clearTimeout(dragRefresh);dragRefresh=null;}if(latest?.cache_ready&&enabledDimensions.some(Boolean))terrain.refresh(dim).catch(e=>reportError('index dispatch',e));update();});light.onchange=()=>{terrain.dropZoomSnapshot();for(const item of terrain.cells.values())clearCell(item);update();};update();setInterval(update,1000);
-window.__minedmapReady0067=true;
+window.__minedmapReady0069=true;

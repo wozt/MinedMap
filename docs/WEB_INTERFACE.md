@@ -17,3 +17,7 @@ Short native retention keeps at most 16 formerly visible tiles within one tile o
 - `/biome/<dimension>/<block-x>/<block-z>.json`
 
 Dimension IDs: `overworld`, `the_nether`, `the_end`. GET/HEAD only. This is an unauthenticated service; a public map also exposes status and player data. See [installation](INSTALLATION.md).
+
+## Coordinate search and shared links (0069)
+
+Enter integer Minecraft X/Z in the Map panel and submit to move within the active dimension at the current zoom. Copy map link includes dimension, rounded center coordinates and displayed Z0–Z9 zoom (including half steps) in the URL fragment. Opening that link overrides the configured initial view once, provided the dimension is enabled. Normal URLs without a fragment still use configured defaults. No automatic URL updates while moving; copy a new link to share the new view. Clipboard failure exposes a selectable URL. No terrain generation or cache changes.
