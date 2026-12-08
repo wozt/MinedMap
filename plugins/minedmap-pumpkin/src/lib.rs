@@ -4,6 +4,7 @@ mod admin;
 mod border;
 mod cache;
 mod http;
+mod identity;
 mod live_events;
 mod offline;
 mod players;
@@ -24,6 +25,7 @@ use std::{
 struct State {
 	http: HttpServer,
 	capture: Capture,
+	identity: identity::Identity,
 }
 fn json(value: serde_json::Value) -> Response {
 	Response::new("200 OK", "application/json", value.to_string().into_bytes())
@@ -221,7 +223,10 @@ impl Plugin for MinedMapPlugin {
 	}
 	fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
 		let config = PluginWebConfig::from_env().map_err(|e| e.to_string())?;
-		let capture = Capture::from_env(&PathBuf::from(context.get_data_folder()))?;
+		let root = PathBuf::from(context.get_data_folder());
+		let capture = Capture::from_env(&root)?;
+		let identity = identity::Identity::new(&root);
+		identity.register(&context)?;
 		let http = HttpServer::bind(config.socket_addr())
 			.map_err(|e| format!("MinedMap: cannot bind {}: {e}", config.socket_addr()))?;
 		tracing::info!(
@@ -234,15 +239,18 @@ impl Plugin for MinedMapPlugin {
 			.state
 			.lock()
 			.map_err(|_| "MinedMap state lock poisoned".to_owned())? =
-			Some(State { http, capture });
+			Some(State { http, capture, identity });
 		let inbox = live_events::Inbox::default();
 		live_events::register(&context, inbox.clone())?;
 		let shared = Arc::clone(&self.state);
 		let id = context.schedule_repeating_task(20, 1, move |server| {
 			if let Ok(mut guard) = shared.try_lock() {
-				if let Some(State { http, capture }) = guard.as_mut() {
+				if let Some(State { http, capture, identity }) = guard.as_mut() {
+					identity.step(&server);
 					let (max_clients, accept_per_cycle) = capture.http_limits();
-					http.poll_limits(max_clients, accept_per_cycle, |path| route(capture, path));
+					http.poll_limits(max_clients, accept_per_cycle, |path, peer, header| {
+						if path == "/identity.json" { json(identity.response(peer, header)) } else { route(capture, path) }
+					});
 					capture.accept_changes(&inbox);
 					capture.step(server);
 				}
@@ -269,6 +277,7 @@ impl Plugin for MinedMapPlugin {
 			.map_err(|_| "MinedMap state lock poisoned".to_owned())?
 			.take()
 		{
+			state.identity.flush();
 			state.capture.shutdown();
 		}
 		Ok(())

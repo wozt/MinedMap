@@ -51,6 +51,9 @@ MINEDMAP_BIND = "127.0.0.1"
                     with urllib.request.urlopen("http://127.0.0.1:18100/status.json", timeout=3) as response:
                         status = json.load(response)
                     assert status["source_backend"] == "pumpkin-saved-world", status
+                    with urllib.request.urlopen("http://127.0.0.1:18100/identity.json", timeout=3) as response:
+                        assert json.load(response) == {"recognized": False, "authenticated": False}
+                        assert response.headers.get("Cache-Control") == "no-store"
                     assert "offline_sources" in status, status
                     assert status["texture_source"] == "embedded", status
                     assert status["texture_count"] >= 1000, status

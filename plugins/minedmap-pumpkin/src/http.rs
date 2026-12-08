@@ -1,7 +1,7 @@
 //! Bounded nonblocking HTTP/1.1 listener. No filesystem routes.
 use std::{
 	io::{self, Read, Write},
-	net::{SocketAddr, TcpListener, TcpStream},
+	net::{IpAddr, SocketAddr, TcpListener, TcpStream},
 };
 
 const MAX_HEADER: usize = 8192;
@@ -59,13 +59,14 @@ fn request(header: &[u8]) -> Result<(bool, &str), Response> {
 
 struct Client {
 	stream: TcpStream,
+	peer: IpAddr,
 	born: u64,
 	header: Vec<u8>,
 	reply: Option<Vec<u8>>,
 	sent: usize,
 }
 impl Client {
-	fn step(&mut self, now: u64, route: &mut impl FnMut(&str) -> Response) -> bool {
+	fn step(&mut self, now: u64, route: &mut impl FnMut(&str, IpAddr, &[u8]) -> Response) -> bool {
 		if now.saturating_sub(self.born) >= MAX_AGE {
 			return false;
 		}
@@ -89,7 +90,7 @@ impl Client {
 				);
 			} else if self.header.windows(4).any(|w| w == b"\r\n\r\n") {
 				self.reply = Some(match request(&self.header) {
-					Ok((head, path)) => route(path).encode(head),
+					Ok((head, path)) => route(path, self.peer, &self.header).encode(head),
 					Err(response) => response.encode(false),
 				});
 			}
@@ -132,7 +133,7 @@ impl HttpServer {
 		&mut self,
 		max_clients: usize,
 		accept_per_cycle: usize,
-		mut route: impl FnMut(&str) -> Response,
+		mut route: impl FnMut(&str, IpAddr, &[u8]) -> Response,
 	) {
 		self.tick = self.tick.saturating_add(1);
 		let now = self.tick;
@@ -142,10 +143,11 @@ impl HttpServer {
 				break;
 			}
 			match self.listener.accept() {
-				Ok((stream, _)) => {
+				Ok((stream, peer)) => {
 					if stream.set_nonblocking(true).is_ok() {
 						self.clients.push(Client {
 							stream,
+							peer: peer.ip(),
 							born: now,
 							header: Vec::new(),
 							reply: None,

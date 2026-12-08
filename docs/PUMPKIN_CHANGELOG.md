@@ -1,5 +1,7 @@
 # Pumpkin fork milestones
 
+- 0071: private five-IP history by UUID and read-only, non-authorizing web recognition; no chat or command path.
+
 - 0070: persistent browser preferences and optional last-view restoration.
 
 - 0069: coordinate search and shareable map views.

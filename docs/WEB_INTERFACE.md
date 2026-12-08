@@ -25,3 +25,7 @@ Enter integer Minecraft X/Z in the Map panel and submit to move within the activ
 ## Browser preferences (0070)
 
 A first-party cookie stores the last active dimension, integer X/Z, displayed zoom (half steps), restore toggle, lightmap, drawer pin, statistics override and permitted ring debug preference for up to one year. Restore is off by default. Explicit valid share links take precedence over a saved view; disabled dimensions are never restored. The Center button continues to use server defaults. The cookie contains no identity or permission and is not an authentication mechanism. Browser profiles do not share preferences. Clearing site cookies resets them.
+
+## Player recognition (0071)
+
+`GET /identity.json` is a private-to-request, non-cacheable recognition hint, not authentication. See [player identity](PLAYER_IDENTITY.md) for deployment and trust boundaries.
