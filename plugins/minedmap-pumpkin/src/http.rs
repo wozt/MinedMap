@@ -1,12 +1,8 @@
 //! Bounded asynchronous HTTP/1.1 listener using WASI 0.3 streams. No filesystem routes.
 use crate::State;
-use futures_util::{
-	future::FutureExt,
-	future::{self, Either},
-	pin_mut,
-	stream::StreamExt,
-};
+use futures_util::future::FutureExt;
 use std::{
+	future,
 	io,
 	net::{IpAddr, SocketAddr},
 	sync::{Arc, Mutex},
@@ -247,7 +243,12 @@ fn socket_error(error: wasip3::sockets::types::ErrorCode) -> io::Error {
 pub struct HttpServer {
 	_listener: TcpSocket,
 	incoming: wasip3::wit_bindgen::StreamReader<TcpSocket>,
-	clients: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'static, ()>>,
+	clients: Vec<Client>,
+}
+
+struct Client {
+	deadline: u64,
+	task: futures_util::future::BoxFuture<'static, ()>,
 }
 
 impl HttpServer {
@@ -259,7 +260,7 @@ impl HttpServer {
 		Ok(Self {
 			_listener: socket,
 			incoming,
-			clients: futures_util::stream::FuturesUnordered::new(),
+			clients: Vec::new(),
 		})
 	}
 
@@ -269,6 +270,13 @@ impl HttpServer {
 		accept_per_cycle: usize,
 		state: Arc<Mutex<Option<State>>>,
 	) {
+		let now = monotonic_clock::now();
+		self.clients.retain_mut(|client| {
+			client.deadline > now
+				&& future::poll_fn(|cx| client.task.as_mut().poll(cx))
+					.now_or_never()
+					.is_none()
+		});
 		for _ in 0..accept_per_cycle.clamp(1, 128) {
 			let Some(client) = self.incoming.next().now_or_never() else {
 				break;
@@ -278,11 +286,12 @@ impl HttpServer {
 				break;
 			};
 			if self.clients.len() < max_clients.clamp(1, 512) {
-				self.clients
-					.push(handle_client(client, Arc::clone(&state)).boxed());
+				self.clients.push(Client {
+					deadline: now.saturating_add(IO_TIMEOUT_NS),
+					task: handle_client(client, Arc::clone(&state)).boxed(),
+				});
 			}
 		}
-		while let Some(Some(())) = self.clients.next().now_or_never() {}
 	}
 }
 
@@ -308,12 +317,7 @@ async fn read_request(input: &mut wasip3::wit_bindgen::StreamReader<u8>) -> Opti
 			}
 		}
 	};
-	let timeout = monotonic_clock::wait_for(IO_TIMEOUT_NS);
-	pin_mut!(read, timeout);
-	match future::select(read, timeout).await {
-		Either::Left((bytes, _)) => bytes,
-		Either::Right((_, _)) => None,
-	}
+	read.await
 }
 
 fn route_state<R>(
@@ -366,9 +370,7 @@ async fn write_response(socket: &TcpSocket, bytes: Vec<u8>) {
 		drop(writer);
 		let _ = completion.await;
 	};
-	let timeout = monotonic_clock::wait_for(IO_TIMEOUT_NS);
-	pin_mut!(write, timeout);
-	let _ = future::select(write, timeout).await;
+	write.await;
 }
 
 async fn handle_client(socket: TcpSocket, state: Arc<Mutex<Option<State>>>) {
