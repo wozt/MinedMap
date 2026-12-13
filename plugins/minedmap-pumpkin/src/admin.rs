@@ -40,7 +40,7 @@ fn dim(name: &str) -> Option<usize> {
 	}
 }
 impl CommandHandler for Admin {
-	fn handle(
+	async fn handle(
 		&self,
 		sender: CommandSender,
 		_server: Server,
@@ -125,7 +125,7 @@ impl CommandHandler for Admin {
 		Ok(1)
 	}
 }
-pub fn register(
+pub async fn register(
 	context: &Context,
 	state: Arc<Mutex<Option<State>>>,
 ) -> pumpkin_plugin_api::Result<()> {
@@ -185,6 +185,6 @@ pub fn register(
 		.then(CommandNode::literal("cancel").execute(h(Action::Cancel)))
 		.then(CommandNode::literal("status").execute(h(Action::Status)))
 		.then(CommandNode::literal("help").execute(h(Action::Help)));
-	context.register_command(command, PERM);
+	context.register_command(command, PERM.to_string()).await;
 	Ok(())
 }

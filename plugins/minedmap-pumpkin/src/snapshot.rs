@@ -753,7 +753,7 @@ impl Capture {
 		}
 	}
 
-	pub fn step(&mut self, server: Server) {
+	pub fn step(&mut self, server: &Server) {
 		self.tick = self.tick.saturating_add(1);
 		if self.tick == 1 {
 			if let Ok(bytes) = std::fs::read(self.root.join("render-settings.json")) {

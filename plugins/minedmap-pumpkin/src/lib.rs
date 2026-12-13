@@ -12,11 +12,12 @@ mod players;
 mod snapshot;
 mod texture;
 use cache::Key;
-use http::{HttpServer, Response};
+use http::Response;
 use minedmap::plugin_config::PluginWebConfig;
 use pumpkin_plugin_api::{
 	Context, Plugin, PluginMetadata, register_plugin,
-	scheduler::{SchedulerExt, cancel_task},
+	scheduler::{self, cancel_task},
+	text::TextComponent,
 };
 use snapshot::Capture;
 use std::{
@@ -24,7 +25,6 @@ use std::{
 	sync::{Arc, Mutex},
 };
 struct State {
-	http: HttpServer,
 	capture: Capture,
 	identity: identity::Identity,
 	chat: chat::Chat,
@@ -198,13 +198,13 @@ fn route(capture: &Capture, path: &str) -> Response {
 	}
 }
 struct MinedMapPlugin {
-	task: Mutex<Option<u32>>,
+	tasks: Mutex<Vec<u32>>,
 	state: Arc<Mutex<Option<State>>>,
 }
 impl Plugin for MinedMapPlugin {
 	fn new() -> Self {
 		Self {
-			task: Mutex::new(None),
+			tasks: Mutex::new(Vec::new()),
 			state: Arc::new(Mutex::new(None)),
 		}
 	}
@@ -223,59 +223,83 @@ impl Plugin for MinedMapPlugin {
 			],
 		}
 	}
-	fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+	async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
 		let config = PluginWebConfig::from_env().map_err(|e| e.to_string())?;
 		let root = PathBuf::from(context.get_data_folder());
 		let capture = Capture::from_env(&root)?;
 		let identity = identity::Identity::new(&root);
 		identity.register(&context)?;
-		let chat=chat::Chat::new();
-		chat.register(&context,Arc::clone(&self.state))?;
-		let http = HttpServer::bind(config.socket_addr())
+		let chat = chat::Chat::new();
+		chat.register(&context, Arc::clone(&self.state)).await?;
+		admin::register(&context, Arc::clone(&self.state)).await?;
+		let (max_clients, _) = capture.http_limits();
+		let budget = capture.budget;
+		*self
+			.state
+			.lock()
+			.map_err(|_| "MinedMap state lock poisoned".to_owned())? = Some(State {
+			capture,
+			identity,
+			chat,
+		});
+		let (socket, incoming) = http::bind(config.socket_addr())
 			.map_err(|e| format!("MinedMap: cannot bind {}: {e}", config.socket_addr()))?;
 		tracing::info!(
 			"MinedMap: HTTP listening on {}; progressive loaded chunks, budget {}",
 			config.socket_addr(),
-			capture.budget
+			budget
 		);
-		admin::register(&context, Arc::clone(&self.state))?;
-		*self
-			.state
-			.lock()
-			.map_err(|_| "MinedMap state lock poisoned".to_owned())? =
-			Some(State { http, capture, identity, chat });
 		let inbox = live_events::Inbox::default();
 		live_events::register(&context, inbox.clone())?;
+		let http_state = Arc::clone(&self.state);
+		let http_task = scheduler::schedule_delayed_task(1, move |_server| async move {
+			http::serve(socket, incoming, http_state, max_clients).await;
+		});
 		let shared = Arc::clone(&self.state);
-		let id = context.schedule_repeating_task(20, 1, move |server| {
-			if let Ok(mut guard) = shared.try_lock() {
-				if let Some(State { http, capture, identity, chat }) = guard.as_mut() {
-					identity.step(&server);
-					chat.step();
-					let (max_clients, accept_per_cycle) = capture.http_limits();
-					http.poll_limits(max_clients, accept_per_cycle, |path, peer, header, post, body| {
-                        if post {chat.send(identity,&server,peer,header,body)}
-                        else if path=="/chat.json" {json(chat.read(identity,peer,header))}
-                        else if path=="/identity.json" {json(identity.response(peer,header))}
-                        else {route(capture,path)}
-                    });
-					capture.accept_changes(&inbox);
-					capture.step(server);
+		let id = scheduler::schedule_repeating_task(20, 1, move |server| {
+			let shared = Arc::clone(&shared);
+			let inbox = inbox.clone();
+			async move {
+				let outbound = if let Ok(mut guard) = shared.try_lock() {
+					if let Some(State {
+						capture,
+						identity,
+						chat,
+					}) = guard.as_mut()
+					{
+						identity.step(&server);
+						chat.step();
+						capture.accept_changes(&inbox);
+						capture.step(&server);
+						chat.take_outbound()
+					} else {
+						Vec::new()
+					}
+				} else {
+					Vec::new()
+				};
+				for message in outbound {
+					server
+						.broadcast_message(
+							TextComponent::text(&message),
+							TextComponent::text("Server"),
+						)
+						.await;
 				}
 			}
 		});
 		*self
-			.task
+			.tasks
 			.lock()
-			.map_err(|_| "MinedMap task lock poisoned".to_owned())? = Some(id);
+			.map_err(|_| "MinedMap task lock poisoned".to_owned())? = vec![http_task, id];
 		Ok(())
 	}
-	fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
-		if let Some(id) = self
-			.task
+	async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+		for id in self
+			.tasks
 			.lock()
 			.map_err(|_| "MinedMap task lock poisoned".to_owned())?
-			.take()
+			.drain(..)
 		{
 			cancel_task(id);
 		}

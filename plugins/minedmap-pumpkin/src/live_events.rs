@@ -2,7 +2,7 @@
 use crate::cache::{DIMENSIONS, Key};
 use pumpkin_plugin_api::{
 	Context, Server,
-	events::{BlockBreakEvent, BlockPlaceEvent, EventData, EventHandler, EventPriority},
+	events::{BlockBreakEvent, BlockPlaceEvent, EventHandler, EventPriority, EventRef},
 	player::Player,
 };
 use std::{
@@ -38,21 +38,25 @@ impl Changed {
 	}
 }
 impl EventHandler<BlockBreakEvent> for Changed {
-	fn handle(&self, _: Server, event: EventData<BlockBreakEvent>) -> EventData<BlockBreakEvent> {
-		if !event.cancelled {
-			if let Some(p) = event.player.as_ref() {
-				self.enqueue(p, event.block_pos.x, event.block_pos.z);
+	async fn handle(&self, _: Server, event: EventRef<'_, BlockBreakEvent>) {
+		let Ok(data) = event.get() else {
+			return;
+		};
+		if !data.cancelled {
+			if let Some(p) = data.player.as_ref() {
+				self.enqueue(p, data.block_pos.x, data.block_pos.z);
 			}
 		}
-		event
 	}
 }
 impl EventHandler<BlockPlaceEvent> for Changed {
-	fn handle(&self, _: Server, event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
-		if !event.cancelled && event.can_build {
-			self.enqueue(&event.player, event.block_pos.x, event.block_pos.z);
+	async fn handle(&self, _: Server, event: EventRef<'_, BlockPlaceEvent>) {
+		let Ok(data) = event.get() else {
+			return;
+		};
+		if !data.cancelled && data.can_build {
+			self.enqueue(&data.player, data.block_pos.x, data.block_pos.z);
 		}
-		event
 	}
 }
 pub fn register(context: &Context, inbox: Inbox) -> pumpkin_plugin_api::Result<()> {
@@ -62,11 +66,11 @@ pub fn register(context: &Context, inbox: Inbox) -> pumpkin_plugin_api::Result<(
 		},
 		EventPriority::Lowest,
 		false,
-	)?;
+	);
 	context.register_event_handler::<BlockPlaceEvent, _>(
 		Changed { inbox },
 		EventPriority::Lowest,
 		false,
-	)?;
+	);
 	Ok(())
 }
