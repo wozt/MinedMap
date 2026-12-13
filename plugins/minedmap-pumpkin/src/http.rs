@@ -2,8 +2,7 @@
 use crate::State;
 use futures_util::future::FutureExt;
 use std::{
-	future,
-	io,
+	future, io,
 	net::{IpAddr, SocketAddr},
 	sync::{Arc, Mutex},
 };
