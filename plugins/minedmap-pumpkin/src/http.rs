@@ -244,45 +244,45 @@ fn socket_error(error: wasip3::sockets::types::ErrorCode) -> io::Error {
 	io::Error::other(format!("WASI TCP socket: {error:?}"))
 }
 
-pub type Listener = (TcpSocket, wasip3::wit_bindgen::StreamReader<TcpSocket>);
-
-pub fn bind(addr: SocketAddr) -> io::Result<Listener> {
-	let (family, local) = socket_address(addr);
-	let socket = TcpSocket::create(family).map_err(socket_error)?;
-	socket.bind(local).map_err(socket_error)?;
-	let incoming = socket.listen().map_err(socket_error)?;
-	Ok((socket, incoming))
+pub struct HttpServer {
+	_listener: TcpSocket,
+	incoming: wasip3::wit_bindgen::StreamReader<TcpSocket>,
+	clients: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'static, ()>>,
 }
 
-pub async fn serve(
-	socket: TcpSocket,
-	mut incoming: wasip3::wit_bindgen::StreamReader<TcpSocket>,
-	state: Arc<Mutex<Option<State>>>,
-	max_clients: usize,
-) {
-	let _listener_socket = socket;
-	tracing::debug!("MinedMap HTTP accept loop started");
-	let mut clients = futures_util::stream::FuturesUnordered::new();
-	loop {
-		let accept = incoming.next();
-		let timeout = monotonic_clock::wait_for(20_000_000);
-		pin_mut!(accept, timeout);
-		match future::select(accept, timeout).await {
-			Either::Left((Some(client), _)) => {
-				tracing::debug!("MinedMap HTTP accepted a connection");
-				if clients.len() >= max_clients.clamp(1, 512) {
-					drop(client);
-				} else {
-					clients.push(handle_client(client, Arc::clone(&state)));
-				}
-			}
-			Either::Left((None, _)) => {
+impl HttpServer {
+	pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+		let (family, local) = socket_address(addr);
+		let socket = TcpSocket::create(family).map_err(socket_error)?;
+		socket.bind(local).map_err(socket_error)?;
+		let incoming = socket.listen().map_err(socket_error)?;
+		Ok(Self {
+			_listener: socket,
+			incoming,
+			clients: futures_util::stream::FuturesUnordered::new(),
+		})
+	}
+
+	pub fn poll_limits(
+		&mut self,
+		max_clients: usize,
+		accept_per_cycle: usize,
+		state: Arc<Mutex<Option<State>>>,
+	) {
+		for _ in 0..accept_per_cycle.clamp(1, 128) {
+			let Some(client) = self.incoming.next().now_or_never() else {
+				break;
+			};
+			let Some(client) = client else {
 				tracing::warn!("MinedMap HTTP listener stopped");
-				return;
+				break;
+			};
+			if self.clients.len() < max_clients.clamp(1, 512) {
+				self.clients
+					.push(handle_client(client, Arc::clone(&state)).boxed());
 			}
-			Either::Right((_, _)) => {}
 		}
-		while let Some(Some(())) = clients.next().now_or_never() {}
+		while let Some(Some(())) = self.clients.next().now_or_never() {}
 	}
 }
 
