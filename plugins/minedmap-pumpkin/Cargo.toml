@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 minedmap = { path = "../..", default-features = false }
-pumpkin-plugin-api = { git = "https://github.com/wozt/Pumpkin-chunk-api.git", rev = "16fdb6e64ed221092c8b30d9b48da5c818b87015", features = ["saved-world"] }
+pumpkin-plugin-api = { git = "https://github.com/wozt/Pumpkin-chunk-api.git", rev = "acb041a78bb000737f75a78dff1b79f152abc75b", features = ["saved-world"] }
 tracing = "0.1"
 fastnbt = "2.6.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }

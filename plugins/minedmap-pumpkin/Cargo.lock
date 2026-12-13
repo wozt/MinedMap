@@ -999,7 +999,7 @@ dependencies = [
 [[package]]
 name = "pumpkin-plugin-api"
 version = "0.3.0+26.4-26.70"
-source = "git+https://github.com/wozt/Pumpkin-chunk-api.git?rev=16fdb6e64ed221092c8b30d9b48da5c818b87015#16fdb6e64ed221092c8b30d9b48da5c818b87015"
+source = "git+https://github.com/wozt/Pumpkin-chunk-api.git?rev=acb041a78bb000737f75a78dff1b79f152abc75b#acb041a78bb000737f75a78dff1b79f152abc75b"
 dependencies = [
  "postcard",
  "serde_json",
